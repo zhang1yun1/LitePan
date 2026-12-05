@@ -42,24 +42,24 @@ jobs:
 
             # 保护本地定制的驱动可见性与注册配置，防止被 -X theirs 覆盖
             python3 - <<'PY'
-from pathlib import Path
-import re
+          from pathlib import Path
+          import re
 
-for path_str in ("drivers/139Cloud/driver.go", "drivers/189Cloud/driver.go"):
-    p = Path(path_str)
-    if p.exists():
-        text = p.read_text(encoding="utf-8")
-        new_text = re.sub(r"InternalExperimental:\s*true", "InternalExperimental:   false", text)
-        if new_text != text:
-            p.write_text(new_text, encoding="utf-8")
+          for path_str in ("drivers/139Cloud/driver.go", "drivers/189Cloud/driver.go"):
+              p = Path(path_str)
+              if p.exists():
+                  text = p.read_text(encoding="utf-8")
+                  new_text = re.sub(r"InternalExperimental:\s*true", "InternalExperimental:   false", text)
+                  if new_text != text:
+                      p.write_text(new_text, encoding="utf-8")
 
-all_go = Path("drivers/all.go")
-if Path("drivers/115Cloud").is_dir() and all_go.exists():
-    text = all_go.read_text(encoding="utf-8")
-    if '"litepan/drivers/115Cloud"' not in text:
-        text = text.replace('\t_ "litepan/drivers/115_Open"', '\t_ "litepan/drivers/115Cloud"\n\t_ "litepan/drivers/115_Open"', 1)
-        all_go.write_text(text, encoding="utf-8")
-PY
+          all_go = Path("drivers/all.go")
+          if Path("drivers/115Cloud").is_dir() and all_go.exists():
+              text = all_go.read_text(encoding="utf-8")
+              if '"litepan/drivers/115Cloud"' not in text:
+                  text = text.replace('\t_ "litepan/drivers/115_Open"', '\t_ "litepan/drivers/115Cloud"\n\t_ "litepan/drivers/115_Open"', 1)
+                  all_go.write_text(text, encoding="utf-8")
+          PY
 
             echo "has_update=true" >> $GITHUB_OUTPUT
           fi
