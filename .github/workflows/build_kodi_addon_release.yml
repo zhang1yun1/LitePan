@@ -39,7 +39,28 @@ jobs:
               echo "Merge encountered conflicts, aborting merge to preserve local files..."
               git merge --abort || true
             fi
-            git push origin main || echo "No changes to push or push skipped."
+
+            # 保护本地定制的驱动可见性与注册配置，防止被 -X theirs 覆盖
+            python3 - <<'PY'
+from pathlib import Path
+import re
+
+for path_str in ("drivers/139Cloud/driver.go", "drivers/189Cloud/driver.go"):
+    p = Path(path_str)
+    if p.exists():
+        text = p.read_text(encoding="utf-8")
+        new_text = re.sub(r"InternalExperimental:\s*true", "InternalExperimental:   false", text)
+        if new_text != text:
+            p.write_text(new_text, encoding="utf-8")
+
+all_go = Path("drivers/all.go")
+if Path("drivers/115Cloud").is_dir() and all_go.exists():
+    text = all_go.read_text(encoding="utf-8")
+    if '"litepan/drivers/115Cloud"' not in text:
+        text = text.replace('\t_ "litepan/drivers/115_Open"', '\t_ "litepan/drivers/115Cloud"\n\t_ "litepan/drivers/115_Open"', 1)
+        all_go.write_text(text, encoding="utf-8")
+PY
+
             echo "has_update=true" >> $GITHUB_OUTPUT
           fi
 
@@ -54,6 +75,15 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y zip curl
 
+      - name: Tidy Go Dependencies & Restore Customizations
+        if: steps.sync.outputs.has_update == 'true'
+        run: |
+          go mod tidy
+          if [ -n "$(git status --porcelain go.mod go.sum drivers/)" ]; then
+            git add go.mod go.sum drivers/
+            git commit -m "chore(ci): tidy go dependencies and preserve custom drivers after upstream merge"
+          fi
+
       - name: Run Kodi Addon Build Script (Multi-Architecture)
         if: steps.sync.outputs.has_update == 'true'
         run: |
@@ -62,6 +92,11 @@ jobs:
           SKIP_BUILD_WEB=1 ./build_kodi_addon.sh linux-aarch64
           echo "Building Linux AMD64 (x86_64) package..."
           SKIP_BUILD_WEB=1 ./build_kodi_addon.sh linux-x86_64
+
+      - name: Push Merged Updates to Main
+        if: steps.sync.outputs.has_update == 'true'
+        run: |
+          git push origin main || echo "No changes to push or push skipped."
 
       - name: Determine Version and Locate Assets
         if: steps.sync.outputs.has_update == 'true'
