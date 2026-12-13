@@ -43,9 +43,6 @@ func (d *Driver) resolveCookie() string {
 // RefreshAuth 健康检查；Cookie 认证无 refresh_token，仅验 Cookie 有效性。
 func (d *Driver) RefreshAuth(ctx context.Context, _ driver.RefreshCaller) (driver.RefreshOutcome, error) {
 	if err := d.Ping(ctx); err != nil {
-		if ae, ok := domain.AsAppError(err); ok && ae.Code == domain.CodeAuthExpired {
-			return driver.RefreshFatal, err
-		}
 		return driver.RefreshRetryable, err
 	}
 	return driver.RefreshSuccess, nil
