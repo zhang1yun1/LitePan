@@ -3,6 +3,7 @@ package strm
 import (
 	"context"
 	"fmt"
+	"litepan/internal/cache"
 	"litepan/internal/core/driverexec"
 	"litepan/internal/domain"
 	"litepan/internal/driver"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type metadataTestDriver struct {
@@ -246,7 +248,7 @@ func TestBranchScanListsNewFoldersOnceAndMonitorsOnlySeries(t *testing.T) {
 	clear(drv.listCalls)
 	drv.items["flat"] = append(drv.items["flat"], domain.FileItem{ID: "e", Name: "剥茧.S01E02.mkv"})
 	result, err = ScanTask(t.Context(), task, deps, domain.StrmRunModeBranch)
-	want = map[string]int{"": 1, "movies": 1, "tv": 2, "show": 1, "season": 1, "flat": 1}
+	want = map[string]int{"": 1, "movies": 1, "tv": 1, "show": 1, "season": 1, "flat": 1}
 	if err != nil || result.GeneratedCount != 1 || !maps.Equal(drv.listCalls, want) || len(repo.created) != 2 {
 		t.Fatalf("再次扫描结果=%+v，错误=%v，目录读取次数=%v", result, err, drv.listCalls)
 	}
@@ -813,6 +815,38 @@ func TestManualBranchAllowsEmptyBaseCleanup(t *testing.T) {
 	checkMissingBranchCleanup(t, domain.StrmRunModeBranch, []domain.FileItem{})
 }
 
+func TestMovedBranchDoesNotScanOldIDOrRemoveLocalFiles(t *testing.T) {
+	for _, typ := range []string{domain.StrmBranchTypeBase, domain.StrmBranchTypeTemporary} {
+		t.Run(typ, func(t *testing.T) {
+			root := t.TempDir()
+			local := filepath.Join(root, "任务", "新片", "原片.strm")
+			if err := os.MkdirAll(filepath.Dir(local), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(local, ownedTestSTRM("原片.mkv"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			repo := &safetyBranchRepo{branches: []*domain.StrmBranch{{ID: 1, AccountID: 1, ParentID: "moved", Path: "/影视/新片", RelativePath: "新片", BranchType: typ, Recursive: true}}}
+			drv := &metadataTestDriver{listCalls: map[string]int{}, items: map[string][]domain.FileItem{"659": {{ID: "other", Name: "其他", IsDir: true}}, "moved": {{ID: "film", Name: "范围外.mkv"}}}}
+			c := cache.NewService(cache.Options{})
+			defer c.Close()
+			c.Set(cache.DirKey(1, "659"), cache.DirList{{ID: "moved", Name: "新片", IsDir: true}}, time.Hour)
+			files := file.NewService(driverexec.New(metadataTestProvider{drv: drv}, nil), c, nil, nil, nil, nil)
+			if old, err := files.List(t.Context(), 1, "659", false); err != nil || len(old) != 1 || old[0].ID != "moved" || drv.listCalls["659"] != 0 {
+				t.Fatalf("预置旧缓存未命中：%v，%v", old, err)
+			}
+			task := &domain.StrmTask{ID: 1, AccountID: 1, Path: "/影视", ParentID: "659", Recursive: true, OutputFolder: "任务", Extensions: "mkv", ScanMode: domain.StrmScanModeIncrementalUpdate}
+			res, err := ScanTask(t.Context(), task, ScanDeps{Files: files, Branches: repo, StrmDir: root, Token: scannerTestToken}, domain.StrmRunModeBranch)
+			if err != nil || len(res.Failures) != 1 || drv.listCalls["659"] != 1 || drv.listCalls["moved"] != 0 || res.GeneratedCount != 0 || len(repo.deleted) != 0 {
+				t.Fatalf("失效分支应提示并跳过：请求 %v，删除 %v，结果 %+v，错误 %v", drv.listCalls, repo.deleted, res, err)
+			}
+			if _, err := os.Stat(local); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAutoBranchDeletesMissingBranchAfterNonEmptyBaseListing(t *testing.T) {
 	checkMissingBranchCleanup(t, domain.StrmRunModeAuto, []domain.FileItem{{ID: "readme-id", Name: "说明.txt", Size: 128}})
 }
@@ -835,9 +869,9 @@ func checkMissingBranchCleanup(t *testing.T, mode string, baseItems []domain.Fil
 	drv := &metadataTestDriver{items: map[string][]domain.FileItem{"base-id": baseItems}}
 	files := file.NewService(driverexec.New(metadataTestProvider{drv: drv}, nil), nil, nil, nil, nil, nil)
 	task := &domain.StrmTask{
-		ID:                 1,
-		AccountID:          1,
-		Path:               "/云影音",
+		ID:        1,
+		AccountID: 1,
+		Path:      "/云影音", ParentID: "base-id",
 		BranchCheckEnabled: true,
 		ScanMode:           domain.StrmScanModeIncrementalUpdate,
 		Extensions:         "mkv",

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"litepan/internal/core/driverexec"
@@ -20,9 +21,13 @@ type moveTestDriver struct {
 	renamed      []string
 	renameCalls  int
 	failAtRename int
+	hideBackup   bool
 }
 
 func (d *moveTestDriver) ListFiles(_ context.Context, parentID string) ([]domain.FileItem, error) {
+	if d.hideBackup && d.renameCalls == 1 {
+		return nil, nil
+	}
 	return append([]domain.FileItem(nil), d.children[parentID]...), nil
 }
 
@@ -78,6 +83,23 @@ func moveRequest(src, dst string) *http.Request {
 	return req
 }
 
+func TestMoveBackupConfirmationResponse(t *testing.T) {
+	for _, tc := range []struct {
+		kind domain.IDKind
+		want string
+	}{{domain.IDStable, "已恢复原文件"}, {domain.IDPath, ".litepan-overwrite-"}} {
+		drv := &moveTestDriver{hideBackup: true, children: map[string][]domain.FileItem{"": {{ID: "src-id", Name: "src"}, {ID: "dst-id", Name: "dst", IDKind: tc.kind}}}}
+		w := httptest.NewRecorder()
+		newMoveTestServer(t, drv).serveMove(w, moveRequest("src", "dst"))
+		if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), tc.want) || !strings.Contains(w.Body.String(), "无法确认备份") {
+			t.Errorf("ID 类型 %d，响应 %d %s", tc.kind, w.Code, w.Body)
+		}
+		if !strings.Contains(w.Body.String(), "无法确认目标目录") {
+			t.Errorf("ID 类型 %d 应保留原始错误，响应 %s", tc.kind, w.Body)
+		}
+	}
+}
+
 func TestMoveMissingSourceDoesNotDeleteTarget(t *testing.T) {
 	drv := &moveTestDriver{children: map[string][]domain.FileItem{
 		"": {{ID: "dst-id", Name: "dst"}},
@@ -110,6 +132,30 @@ func TestMoveOverwriteBacksUpAndRemovesConflictingTarget(t *testing.T) {
 	}
 	if got := drv.children[""]; len(got) != 1 || got[0].Name != "dst" || got[0].ID != "src-id" {
 		t.Fatalf("覆盖后目录内容不符：%#v", got)
+	}
+}
+
+type lostMoveResponseDriver struct{ *moveTestDriver }
+
+func (d *lostMoveResponseDriver) RenameFile(ctx context.Context, id, name string) error {
+	if err := d.moveTestDriver.RenameFile(ctx, id, name); err != nil {
+		return err
+	}
+	if id == "src-id" {
+		return errors.New("上游响应中断")
+	}
+	return nil
+}
+
+func TestMoveOverwriteKeepsBothFilesOnLostResponse(t *testing.T) {
+	drv := &lostMoveResponseDriver{&moveTestDriver{children: map[string][]domain.FileItem{
+		"": {{ID: "src-id", Name: "src"}, {ID: "dst-id", Name: "dst"}},
+	}}}
+	w := httptest.NewRecorder()
+	newMoveTestServer(t, drv).serveMove(w, moveRequest("src", "dst"))
+	items := drv.children[""]
+	if w.Code < 400 || len(drv.renamed) != 2 || len(drv.deleted) != 0 || len(items) != 2 || items[0].Name != "dst" || !strings.Contains(w.Body.String(), items[1].Name) {
+		t.Fatalf("应同时保留新文件和备份，并返回备份名：%v %v %s", items, drv.renamed, w.Body)
 	}
 }
 

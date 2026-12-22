@@ -35,21 +35,46 @@ type stagingFile struct {
 	taskID  string
 }
 
-func (f *stagingFile) uploadCompleted(ctx context.Context) bool {
+func (f *stagingFile) shouldRetire(ctx context.Context) bool {
 	f.mu.RLock()
-	taskID, uploads := f.taskID, f.uploads
+	taskID, uploads, tempPath := f.taskID, f.uploads, f.tempPath
+	name, parentID, b := f.name, f.parentID, f.b
 	f.mu.RUnlock()
 	if taskID == "" || uploads == nil {
 		return false
 	}
 	task, ok := uploads.Get(ctx, taskID)
-	return ok && task != nil && (task.Status == upload.StatusSuccess || task.Status == upload.StatusSkipped)
+	if ok && task != nil {
+		return task.Status == upload.StatusSuccess || task.Status == upload.StatusSkipped
+	}
+	// 历史记录可能已清理。临时文件也消失时让调用方重新查询远端，不能假定上传成功。
+	_, err := os.Stat(tempPath)
+	if tempPath != "" && os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || b == nil || b.deps.Files == nil {
+		return false
+	}
+	// 临时文件还在时远端也可能已经收到文件，不能把已完成的节点一直留在 staging。
+	items, err := b.deps.Files.List(ctx, b.accountID(), parentID, true)
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		if item.Name == name && !item.IsDir && item.ID != "" {
+			return true
+		}
+	}
+	return false
 }
 
-func (d *cloudDir) retireCompletedStaging(ctx context.Context, name string, ch *fs.Inode) bool {
+func (d *cloudDir) retireStaging(ctx context.Context, name string, ch *fs.Inode) bool {
 	st, ok := ch.Operations().(*stagingFile)
-	if !ok || !st.uploadCompleted(ctx) {
+	if !ok || !st.shouldRetire(ctx) || d.GetChild(name) != ch {
 		return false
+	}
+	if st.tempPath != "" {
+		_ = os.Remove(st.tempPath)
 	}
 	d.RmChild(name)
 	return true

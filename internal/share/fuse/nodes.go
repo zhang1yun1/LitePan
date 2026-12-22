@@ -72,7 +72,7 @@ func (d *cloudDir) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		if _, ok := seen[name]; ok {
 			continue
 		}
-		if _, ok := ch.Operations().(*stagingFile); ok {
+		if _, ok := ch.Operations().(*stagingFile); ok && !d.retireStaging(ctx, name, ch) {
 			entries = append(entries, fuse.DirEntry{
 				Name: name,
 				Mode: fuse.S_IFREG,
@@ -88,7 +88,7 @@ func (d *cloudDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	// 先查本会话内存节点：刚创建、尚未在网盘列表可见的 staging 文件与新建目录优先命中。
 	if ch := d.GetChild(name); ch != nil {
 		if n, ok := ch.Operations().(*stagingFile); ok {
-			if !d.retireCompletedStaging(ctx, name, ch) {
+			if !d.retireStaging(ctx, name, ch) {
 				var a fuse.AttrOut
 				if errno := n.Getattr(ctx, nil, &a); errno != 0 {
 					return nil, errno
@@ -166,7 +166,7 @@ func (d *cloudDir) Unlink(ctx context.Context, name string) syscall.Errno {
 	}
 	if ch := d.GetChild(name); ch != nil {
 		if st, ok := ch.Operations().(*stagingFile); ok {
-			if !d.retireCompletedStaging(ctx, name, ch) {
+			if !d.retireStaging(ctx, name, ch) {
 				return d.unlinkStaging(st)
 			}
 		}
@@ -259,7 +259,7 @@ func (d *cloudDir) Rename(ctx context.Context, name string, newParent fs.InodeEm
 	// 源优先取本会话内存节点：刚创建、尚未在网盘列表可见的 staging 文件与新建目录。
 	if src := d.GetChild(name); src != nil {
 		if st, ok := src.Operations().(*stagingFile); ok {
-			if !d.retireCompletedStaging(ctx, name, src) {
+			if !d.retireStaging(ctx, name, src) {
 				return d.renameStaging(ctx, st, targetDir, newName)
 			}
 			src = d.GetChild(name)
@@ -321,24 +321,25 @@ func (d *cloudDir) renameStaging(ctx context.Context, st *stagingFile, targetDir
 	if targetID := targetDir.id(); targetID != d.id() {
 		newTarget, newDisplay = targetID, targetDir.targetDisplayPath()
 	}
-	st.mu.Lock()
+	st.mu.RLock()
 	oldName, taskID, uploads := st.name, st.taskID, st.uploads
+	st.mu.RUnlock()
+	if taskID != "" && uploads != nil && (newTarget != "" || oldName != newName) {
+		renamed, err := uploads.RenameTask(ctx, taskID, newName, newTarget, newDisplay)
+		if err != nil {
+			return errnoFor(err)
+		}
+		// 任务已清理或正在上传，不能只改临时节点名。
+		if !renamed {
+			return syscall.EBUSY
+		}
+	}
+	st.mu.Lock()
 	st.name = newName
 	if newTarget != "" {
 		st.parentID, st.displayPath = newTarget, newDisplay
 	}
 	st.mu.Unlock()
-
-	if taskID != "" && uploads != nil && (newTarget != "" || oldName != newName) {
-		if _, err := uploads.RenameTask(ctx, taskID, newName, newTarget, newDisplay); err != nil && d.b.deps.Log != nil {
-			d.b.deps.Log.Warn("FUSE staging rename 更新上传任务失败",
-				"task_id", taskID,
-				"old_name", oldName,
-				"new_name", newName,
-				"err", err,
-			)
-		}
-	}
 	return 0
 }
 

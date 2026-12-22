@@ -58,7 +58,8 @@ type ScanDeps struct {
 	OnProgress     ScanProgressReporter
 	Failures       *FailureCollector
 	recordChange   scanChangeRecorder
-	forceFullScope bool // 扫描完整任务范围，沿用原触发方式的清理保护
+	branchListings map[string][]domain.FileItem // 复用本轮分支校验时已读取的目录
+	forceFullScope bool                         // 扫描完整任务范围，沿用原触发方式的清理保护
 }
 
 type ScanResult struct {
@@ -132,6 +133,7 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 		return scanEnhancedTask(ctx, task, deps, root, rules, failures, runMode)
 	}
 	var allBranches []*domain.StrmBranch
+	var missing map[string]bool
 	if useBranch && deps.Branches != nil {
 		if _, err := deps.Branches.DeleteExpired(ctx, task.ID); err != nil {
 			return result, err
@@ -144,7 +146,9 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 			return result, err
 		}
 		if deps.Files != nil {
-			if err := validateMonitorBranchIdentities(ctx, task, allBranches, deps.Files); err != nil {
+			deps.branchListings = make(map[string][]domain.FileItem)
+			missing, err = validateMonitorBranchIdentities(ctx, task, allBranches, deps.Files, deps.branchListings)
+			if err != nil {
 				return result, err
 			}
 		}
@@ -159,6 +163,9 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 
 	var monitorScopes, childScopes []scanScope
 	for _, scope := range scopes {
+		if missing[scope.parentID] {
+			continue
+		}
 		if scope.baseEntry {
 			children, remoteNames, err := walkBaseBranchEntry(ctx, task, deps, scope, rules,
 				branchParentIDs, root, &harvest)
@@ -176,6 +183,16 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 	}
 
 	skippedParents, pendingBranchDeletes := findMonitorBranchesMissingRemote(allBranches, state.remoteChildren)
+	// 只有入口目录确认子目录消失时才清理。单独配置的分支不能凭旧 ID 继续扫。
+	for _, branch := range allBranches {
+		if branch == nil || !missing[branch.ParentID] {
+			continue
+		}
+		if _, confirmed := skippedParents[branch.ParentID]; !confirmed {
+			state.skippedDirs[dirKey(splitRelativePath(branch.RelativePath))] = struct{}{}
+			failures.Add(ScanFailureStrm, branch.Path, "在任务源目录下找不到分支，已跳过，请检查分支路径")
+		}
+	}
 	state.pendingBranchDeletes = pendingBranchDeletes
 	for _, branch := range pendingBranchDeletes {
 		state.cleanupScopes = append(state.cleanupScopes, cleanupScope{
@@ -453,17 +470,14 @@ func validateMonitorBranches(task *domain.StrmTask, branches []*domain.StrmBranc
 	return nil
 }
 
-func validateMonitorBranchIdentities(ctx context.Context, task *domain.StrmTask, branches []*domain.StrmBranch, files *file.Service) error {
-	if task == nil || strings.TrimSpace(task.ParentID) == "" {
-		return nil
-	}
-	lists := make(map[string][]domain.FileItem)
+func validateMonitorBranchIdentities(ctx context.Context, task *domain.StrmTask, branches []*domain.StrmBranch, files *file.Service, lists map[string][]domain.FileItem) (map[string]bool, error) {
+	missing := make(map[string]bool)
 	list := func(parentID string) ([]domain.FileItem, error) {
 		key := cache.NormalizeDirParentID(parentID)
 		if items, ok := lists[key]; ok {
 			return items, nil
 		}
-		items, err := files.List(ctx, task.AccountID, parentID, false)
+		items, err := files.List(ctx, task.AccountID, parentID, true)
 		if err == nil {
 			lists[key] = items
 		}
@@ -476,20 +490,20 @@ func validateMonitorBranchIdentities(ctx context.Context, task *domain.StrmTask,
 		parentID, err := resolveMonitorBranchDirectoryID(task, branch.RelativePath, list)
 		if err != nil {
 			if appErr, ok := domain.AsAppError(err); ok && appErr.Code == domain.CodeNotFound {
-				// 远端目录已经不存在时交给后续“失效监控分支”清理流程，不能在这里阻断整轮扫描。
+				missing[branch.ParentID] = true
 				continue
 			}
-			return domain.Errorf(domain.CodeValidation, "监控分支目录校验失败（%s）：%v", branch.Path, err)
+			return nil, domain.Errorf(domain.CodeValidation, "监控分支目录校验失败（%s）：%v", branch.Path, err)
 		}
 		if parentID != cache.NormalizeDirParentID(branch.ParentID) {
-			return domain.Errorf(
+			return nil, domain.Errorf(
 				domain.CodeValidation,
 				"监控分支目录 ID 不属于当前任务源目录（%s），请删除后重新添加该监控分支",
 				branch.Path,
 			)
 		}
 	}
-	return nil
+	return missing, nil
 }
 
 func resolveMonitorBranchDirectoryID(task *domain.StrmTask, relativePath string, list func(string) ([]domain.FileItem, error)) (string, error) {
@@ -673,6 +687,9 @@ func dirRelPath(relDirs []string) string {
 
 // listDirWithNotFoundRetry 三段式列目录：正常列 → not found 强刷一次 → 仍失败则记录并跳过，致命错误返回 err。
 func listDirWithNotFoundRetry(ctx context.Context, task *domain.StrmTask, deps ScanDeps, parentID string, relDirs []string) (items []domain.FileItem, skip bool, err error) {
+	if items, ok := deps.branchListings[cache.NormalizeDirParentID(parentID)]; ok {
+		return items, false, nil
+	}
 	items, err = deps.Files.List(ctx, task.AccountID, parentID, false)
 	if err != nil && looksLikeNotFound(err) {
 		items, err = deps.Files.List(ctx, task.AccountID, parentID, true)

@@ -374,7 +374,9 @@ func TestApplyMovesMetadataFollowers(t *testing.T) {
 func TestApplyMovesTVRootMetadataOnly(t *testing.T) {
 	fs := &simulatedFS{dirs: map[string][]domain.FileItem{
 		"root": {},
-		"show": {
+		"show": {{ID: "wrong", Name: "poster.jpg"}},
+		"show ": {
+			{ID: "ep", Name: "S01E01.mkv"},
 			{ID: "tvshow", Name: "tvshow.nfo"},
 			{ID: "poster", Name: "poster.jpg"},
 			{ID: "fanart", Name: "fanart.jpg"},
@@ -392,11 +394,14 @@ func TestApplyMovesTVRootMetadataOnly(t *testing.T) {
 			TargetParentID: "root",
 			TargetName:     "测试剧 (2025)",
 			Metadata:       map[string]any{"is_work_dir": true},
+		}, {
+			ID: "a2", Kind: moplan.ActionKindRelocate, SourceID: "ep", SourceName: "S01E01.mkv", SourceParentID: "show ", TargetParentID: "ref:a1", TargetName: "S01E01.mkv", Metadata: map[string]any{"group_uid": "group"},
 		}},
 		Diagnostics: map[string]any{
 			"meta_followers": []map[string]any{{
 				"scope":         "tv_root",
-				"source_dir_id": "show",
+				"source_dir_id": "show ",
+				"group_uid":     "group",
 				"depend_on":     "a1",
 				"meta_exts":     []string{"nfo", "jpg", "png"},
 			}},
@@ -408,6 +413,9 @@ func TestApplyMovesTVRootMetadataOnly(t *testing.T) {
 	targetID := plan.Actions[0].ResolvedID
 	if targetID == "" {
 		t.Fatal("作品目录未创建")
+	}
+	if len(fs.dirs["show"]) != 1 || fs.dirs["show"][0].ID != "wrong" {
+		t.Fatal("不应读取去掉尾空格后的同名目录")
 	}
 	got := map[string]bool{}
 	for _, item := range fs.dirs[targetID] {
@@ -487,6 +495,124 @@ func TestTVRootMetadataFollowsPlannedTVMove(t *testing.T) {
 	}
 	if len(fs.dirs[seasonID]) != 1 || !strings.HasSuffix(fs.dirs[seasonID][0].Name, "S01E01.mkv") {
 		t.Fatalf("剧集未进入目标季目录：%+v", fs.dirs[seasonID])
+	}
+}
+
+func TestWholeTVMoveLeavesUnrelatedFilesAtExactSource(t *testing.T) {
+	fs := &simulatedFS{dirs: map[string][]domain.FileItem{
+		"root":    {{ID: "show ", Name: "测试剧 ", IsDir: true}},
+		"show":    {{ID: "other", Name: "poster.jpg"}},
+		"show ":   {{ID: "ep", Name: "测试剧.S01E01.mkv"}, {ID: "poster", Name: "poster.jpg"}, {ID: "personal", Name: "日记.jpg"}},
+		"target ": {},
+	}}
+	cfg := planner.TaskConfigFromMap(map[string]any{
+		"target_directory_id": "root", "target_root_id": "target ", "action_type": "move",
+		"media_type": "tv", "recursive": true, "file_extensions": "mkv", "metadata_extensions": "jpg",
+	})
+	plan, err := planner.New(t.Context(), fs, 1, cfg, planner.Settings{}, "tv-root", nil, nil, nil, nil).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved moplan.Plan
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.New(t.Context(), fs, &saved, 1, false, nil, nil).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.dirs["target "]) != 1 || len(fs.dirs["show"]) != 1 || len(fs.dirs["show "]) != 1 || fs.dirs["show "][0].ID != "personal" {
+		t.Fatalf("只应移动带空格目录的剧集和海报：%v", fs.dirs)
+	}
+	target := fs.dirs["target "][0].ID
+	if !slices.ContainsFunc(fs.dirs[target], func(item domain.FileItem) bool { return item.ID == "poster" }) {
+		t.Fatalf("目标作品未收到正确海报：%v", fs.dirs)
+	}
+}
+
+type tvMoveFS struct {
+	*simulatedFS
+	mode string
+}
+
+func (f *tvMoveFS) MoveFiles(ctx context.Context, accountID int64, ids []string, target, source string) error {
+	if len(ids) > 0 && strings.HasPrefix(ids[0], "meta") {
+		switch f.mode {
+		case "全部失败":
+			return fmt.Errorf("模拟失败")
+		case "部分成功":
+			if len(ids) > 1 {
+				if err := f.simulatedFS.MoveFiles(ctx, accountID, ids[:1], target, source); err != nil {
+					return err
+				}
+				return fmt.Errorf("模拟部分成功")
+			}
+			return fmt.Errorf("模拟单项失败")
+		}
+	}
+	return f.simulatedFS.MoveFiles(ctx, accountID, ids, target, source)
+}
+
+func TestTVRootMetadataRequiresEpisodeAndCountsResults(t *testing.T) {
+	for _, tc := range []struct {
+		mode, want string
+		left       int
+	}{
+		{"剧集缺失", "无剧集移入", 2},
+		{"同名不同文件", "无剧集移入", 3},
+		{"目标只有同名旧文件", "无剧集移入", 2},
+		{"同一集已就位", "成功 2，跳过 0，失败 0", 0},
+		{"原地已是目标名", "成功 2，跳过 0，失败 0", 0},
+		{"已有海报", "成功 1，跳过 1，失败 0", 1},
+		{"全部失败", "成功 0，跳过 0，失败 2", 2},
+		{"部分成功", "成功 1，跳过 0，失败 1", 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			fs := &tvMoveFS{&simulatedFS{dirs: map[string][]domain.FileItem{
+				"root": {{ID: "dst", Name: "测试剧", IsDir: true}},
+				"show": {{ID: "meta1", Name: "poster.jpg"}, {ID: "meta2", Name: "tvshow.nfo"}},
+			}}, tc.mode}
+			episode := domain.FileItem{ID: "ep", Name: "S01E01.mkv"}
+			source, targetName := "show", episode.Name
+			location := source
+			switch tc.mode {
+			case "剧集缺失":
+				location = ""
+			case "同一集已就位", "原地已是目标名":
+				location = "dst"
+				if tc.mode == "原地已是目标名" {
+					source = location
+				}
+			case "同名不同文件", "目标只有同名旧文件":
+				fs.dirs["dst"] = []domain.FileItem{{ID: "other", Name: episode.Name}}
+				if tc.mode == "目标只有同名旧文件" {
+					location = ""
+					targetName = "测试剧.S01E01.mkv"
+				}
+			case "已有海报":
+				fs.dirs["dst"] = []domain.FileItem{{ID: "original", Name: "poster.jpg"}}
+			}
+			if location != "" {
+				fs.dirs[location] = append(fs.dirs[location], episode)
+			}
+			plan := &moplan.Plan{Actions: []moplan.PlanAction{
+				{ID: "a1", Kind: moplan.ActionKindEnsureDir, TargetParentID: "root", TargetName: "测试剧"},
+				{ID: "a2", Kind: moplan.ActionKindRelocate, SourceID: episode.ID, SourceName: episode.Name, SourceParentID: source, TargetParentID: "ref:a1", TargetName: targetName, Metadata: map[string]any{"group_uid": "group"}},
+			}, Diagnostics: map[string]any{"meta_followers": []map[string]any{{"scope": "tv_root", "source_dir_id": "show", "group_uid": "group", "depend_on": "a1", "meta_exts": []string{"JPG", "nfo"}}}}}
+			var logs []string
+			if _, err := executor.New(t.Context(), fs, plan, 1, false, func(msg string) { logs = append(logs, msg) }, nil).Apply(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "目标只有同名旧文件" && (len(fs.dirs["dst"]) != 1 || fs.dirs["dst"][0].Name != episode.Name) {
+				t.Fatalf("不应改动同名旧文件：%v", fs.dirs["dst"])
+			}
+			if len(fs.dirs["show"]) != tc.left || !strings.Contains(strings.Join(logs, "\n"), tc.want) {
+				t.Fatalf("源目录 %v，日志 %v", fs.dirs["show"], logs)
+			}
+		})
 	}
 }
 

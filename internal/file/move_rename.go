@@ -95,13 +95,9 @@ func (s *Service) moveAndRenameWithBackup(ctx context.Context, accountID int64, 
 	if err != nil {
 		return item, err
 	}
-	var dest *domain.FileItem
-	for i := range items {
-		if items[i].Name != newName {
-			continue
-		}
-		dest = &items[i]
-		break
+	dest, err := findPathItem(items, newName)
+	if err != nil {
+		return item, err
 	}
 	if dest == nil || dest.ID == item.ID {
 		return s.moveAndRenameFileWithOverwrite(ctx, accountID, item, sourceParentID, targetParentID, newName, false)
@@ -115,38 +111,35 @@ func (s *Service) moveAndRenameWithBackup(ctx context.Context, accountID int64, 
 	if err := s.RenameFile(ctx, accountID, dest.ID, backupName, targetParentID); err != nil {
 		return item, err
 	}
-	backup, findErr := s.findFileByName(ctx, accountID, targetParentID, backupName)
+	// 路径型 ID 在改名后会变。先确认备份可定位，再动源文件。
+	backup, err := s.confirmPathItem(ctx, accountID, targetParentID, domain.FileItem{Name: backupName, IsDir: dest.IsDir}, "备份")
+	if err != nil || (dest.IDKind == domain.IDStable && backup.ID != dest.ID) {
+		if err != nil && dest.IDKind == domain.IDStable && s.RenameFile(ctx, accountID, dest.ID, dest.Name, targetParentID) == nil {
+			return item, &domain.AppError{Code: domain.CodeInternal, Message: "无法确认备份，已恢复原文件", Err: err}
+		}
+		reason := "无法确认备份"
+		if err == nil {
+			reason = "备份 ID 不一致"
+		}
+		return item, &domain.AppError{Code: domain.CodeInternal, Message: fmt.Sprintf("%s，覆盖已停止，请在目标目录核对备份 %s，必要时恢复为 %s", reason, backupName, dest.Name), Err: err}
+	}
 	result, moveErr := s.moveAndRenameFileWithOverwrite(ctx, accountID, item, sourceParentID, targetParentID, newName, false)
 	if moveErr != nil {
-		if findErr == nil && backup != nil {
-			if rollbackErr := s.RenameFile(ctx, accountID, backup.ID, dest.Name, targetParentID); rollbackErr != nil {
-				return item, fmt.Errorf("%v；恢复被覆盖文件失败：%w", moveErr, rollbackErr)
-			}
+		// 上游可能已经完成移动，仅返回响应或后续确认失败。不能把新文件覆盖回去。
+		current, listErr := s.List(ctx, accountID, targetParentID, true)
+		occupied, findErr := findPathItem(current, newName)
+		if listErr != nil || findErr != nil || occupied != nil {
+			return item, domain.Errorf(domain.CodeInternal, "移动结果未确认，请核对目标 %s 和备份 %s：%v", dest.Name, backupName, moveErr)
+		}
+		if rollbackErr := s.RenameFile(ctx, accountID, backup.ID, dest.Name, targetParentID); rollbackErr != nil {
+			return item, domain.Errorf(domain.CodeInternal, "移动失败（%v），请将目标目录中的备份 %s 恢复为 %s：%v", moveErr, backupName, dest.Name, rollbackErr)
 		}
 		return item, moveErr
 	}
-	if findErr == nil && backup != nil {
-		if err := s.DeleteFiles(ctx, accountID, []string{backup.ID}, targetParentID); err != nil {
-			if s.log != nil {
-				s.log.Warn("删除 WebDAV 覆盖备份失败", "account_id", accountID, "task_id", backup.ID, "err", err)
-			}
-		}
+	if err := s.DeleteFiles(ctx, accountID, []string{backup.ID}, targetParentID); err != nil {
+		s.log.Warn("删除 WebDAV 覆盖备份失败", "account_id", accountID, "backup", backupName, "err", err)
 	}
 	return result, nil
-}
-
-func (s *Service) findFileByName(ctx context.Context, accountID int64, parentID, name string) (*domain.FileItem, error) {
-	items, err := s.List(ctx, accountID, parentID, true)
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		if items[i].Name == name {
-			found := items[i]
-			return &found, nil
-		}
-	}
-	return nil, nil
 }
 
 func (s *Service) hasNamedMover(ctx context.Context, accountID int64) (bool, error) {

@@ -88,7 +88,11 @@ func writeMoveErr(w http.ResponseWriter, err error) {
 		return
 	}
 	if ae, ok := domain.AsAppError(err); ok {
-		http.Error(w, ae.Message, ae.HTTPStatus())
+		message := ae.Message
+		if ae.Err != nil && !strings.Contains(message, ae.Err.Error()) {
+			message += "：" + ae.Err.Error()
+		}
+		http.Error(w, message, ae.HTTPStatus())
 		return
 	}
 	if os.IsNotExist(err) {

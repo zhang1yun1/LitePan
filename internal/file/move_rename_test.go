@@ -3,6 +3,7 @@ package file
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,5 +199,23 @@ func TestMoveAndRenameRollsBackUsingMovedPathID(t *testing.T) {
 	}
 	if len(drv.moveTarget) != 2 || drv.moveTarget[1] != "src" {
 		t.Fatalf("改名失败后应移回原目录：targets=%v", drv.moveTarget)
+	}
+}
+
+func TestOverwriteStopsWhenBackupNotVisible(t *testing.T) {
+	for _, kind := range []domain.IDKind{domain.IDStable, domain.IDPath} {
+		drv := &pathIDMoveDriver{target: []domain.FileItem{{Name: "片.mkv", ID: "/dest/片.mkv", IDKind: kind}}}
+		src := domain.FileItem{ID: "/src/片.mkv", Name: "片.mkv", IDKind: kind}
+		_, err := newPathIDMoveService(drv).MoveAndRenameFile(t.Context(), 1, src, "src", "dest", src.Name, true)
+		if errors.Unwrap(err) == nil || len(drv.moveIDs) > 0 || len(drv.renameIDs) == 0 {
+			t.Fatalf("未确认备份时不应移动源文件：%v %+v", err, drv)
+		}
+		if kind == domain.IDStable {
+			if len(drv.renameIDs) != 2 || drv.renameIDs[1] != drv.target[0].ID || drv.renameName[1] != src.Name {
+				t.Fatalf("应按稳定 ID 还原：%+v", drv)
+			}
+		} else if len(drv.renameIDs) != 1 || !strings.Contains(err.Error(), drv.renameName[0]) {
+			t.Fatalf("不能按旧路径恢复，应返回备份名：%v", err)
+		}
 	}
 }

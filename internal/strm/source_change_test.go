@@ -128,11 +128,11 @@ func TestValidateMonitorBranchIdentitiesRejectsStaleSubdirID(t *testing.T) {
 	}}}, nil), nil, nil, nil, nil, nil)
 	task := &domain.StrmTask{AccountID: 7, ParentID: "new-root", Path: "/电影"}
 	branch := &domain.StrmBranch{AccountID: 7, ParentID: "old-sub-id", Path: "/电影/子", RelativePath: "子", BranchType: domain.StrmBranchTypeTemporary}
-	if err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files); err == nil {
+	if _, err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files, map[string][]domain.FileItem{}); err == nil {
 		t.Fatal("同相对路径但旧 ParentID 的历史临时分支应被拒绝")
 	}
 	branch.ParentID = "new-sub-id"
-	if err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files); err != nil {
+	if _, err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files, map[string][]domain.FileItem{}); err != nil {
 		t.Fatalf("从当前任务根解析到的 ParentID 应允许：%v", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestValidateMonitorBranchIdentitiesAllowsMissingDirectoryForCleanup(t *test
 	}}}, nil), nil, nil, nil, nil, nil)
 	task := &domain.StrmTask{AccountID: 7, ParentID: "base-id", Path: "/电影"}
 	branch := &domain.StrmBranch{AccountID: 7, ParentID: "missing-id", Path: "/电影/子", RelativePath: "子", BranchType: domain.StrmBranchTypeTemporary}
-	if err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files); err != nil {
+	if missing, err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files, map[string][]domain.FileItem{}); err != nil || !missing[branch.ParentID] {
 		t.Fatalf("已不存在的监控分支应交给失效清理流程：%v", err)
 	}
 	if !branchPathWithinTask("/", "/") {
@@ -158,15 +158,15 @@ func TestValidateMonitorBranchIdentitiesUsesSanitizedNames(t *testing.T) {
 	files := file.NewService(driverexec.New(metadataTestProvider{drv: &metadataTestDriver{items: items}}, nil), nil, nil, nil, nil, nil)
 	task := &domain.StrmTask{AccountID: 7, ParentID: "base-id", Path: "/云影音"}
 	branch := &domain.StrmBranch{AccountID: 7, ParentID: "dir-id", Path: "/云影音/子 ", RelativePath: "子", BranchType: domain.StrmBranchTypeTemporary}
-	if err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files); err != nil {
+	if _, err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files, map[string][]domain.FileItem{}); err != nil {
 		t.Fatalf("SafeName 净化后的尾空格目录应能解析：%v", err)
 	}
 	items["base-id"] = append(items["base-id"], domain.FileItem{ID: "file-no-space", Name: "子"})
-	if err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files); err != nil {
+	if _, err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files, map[string][]domain.FileItem{}); err != nil {
 		t.Fatalf("同名普通文件不应参与目录身份匹配：%v", err)
 	}
 	items["base-id"] = append(items["base-id"], domain.FileItem{ID: "dir-no-space", Name: "子", IsDir: true})
-	if err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files); err == nil {
+	if _, err := validateMonitorBranchIdentities(t.Context(), task, []*domain.StrmBranch{branch}, files, map[string][]domain.FileItem{}); err == nil {
 		t.Fatal("两个原始目录名净化后相同，无法确定身份时必须拒绝")
 	}
 }

@@ -325,6 +325,30 @@ func TestStdoutAlsoRedactsSensitiveQuery(t *testing.T) {
 	}
 }
 
+func TestRedactNestedQueryAndAPIKeys(t *testing.T) {
+	const raw = "https://example.test/info?page=3&api_key=test-secret&lang=zh"
+	nested := map[string]string{"url": "https://example.test/?access_token=test-secret", "ApiKey": "test-secret"}
+	r := slog.NewRecord(time.Now(), slog.LevelWarn, "模拟", 0)
+	r.Add("query", "api_key=test-secret&language=zh", "only", "Token=test-secret", "safe", "other_api_key=keep")
+	r.AddAttrs(slog.Any("err", errors.New(raw)), slog.Any("meta", map[string]any{"items": []map[string]string{nested}}), slog.Group("group", "url", raw, "apiKey", "test-secret"))
+	var out bytes.Buffer
+	if err := newStdoutHandler(&out, new(slog.LevelVar)).Handle(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(recordToEntry(r, nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{out.String(), string(data)} {
+		if strings.Contains(text, "test-secret") || !strings.Contains(text, "language=zh") || !strings.Contains(text, "other_api_key=keep") || !strings.Contains(text, "api_key=***") || !strings.Contains(text, "access_token=***") || !strings.Contains(text, "lang=zh") {
+			t.Fatalf("日志脱敏异常 %s", text)
+		}
+	}
+	if nested["ApiKey"] != "test-secret" || !strings.Contains(nested["url"], "test-secret") {
+		t.Fatal("日志脱敏修改了原数据")
+	}
+}
+
 func TestRecordToEntryKeepsStructuredAnyDetail(t *testing.T) {
 	meta := map[string]any{"season": 1}
 	record := slog.NewRecord(time.Now(), slog.LevelInfo, "操作完成", 0)

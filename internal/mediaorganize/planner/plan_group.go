@@ -519,7 +519,7 @@ func (p *Planner) resolveGroupFileTarget(
 func (p *Planner) recordNeedsMatch(key groupKey, items []batchEntry, reason string, extra map[string]any) {
 	sourceIDs := make([]string, 0, len(items))
 	for _, item := range items {
-		if sourceID := strings.TrimSpace(item.item.ID); sourceID != "" {
+		if sourceID := item.item.ID; sourceID != "" {
 			sourceIDs = append(sourceIDs, sourceID)
 		}
 	}
