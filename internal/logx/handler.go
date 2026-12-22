@@ -4,8 +4,15 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"regexp"
 	"time"
 )
+
+var sensitiveQueryRe = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|token|auth_key|signature)=)[^&\s"'<>]+`)
+
+func redactLogText(text string) string {
+	return sensitiveQueryRe.ReplaceAllString(text, "${1}***")
+}
 
 type multiHandler struct {
 	stdout slog.Handler
@@ -87,7 +94,7 @@ func recordToEntry(r slog.Record, baseAttrs []slog.Attr, groups []string) Entry 
 		Timestamp: r.Time.Format(time.RFC3339),
 		Level:     LevelToInt(r.Level),
 		Module:    string(ModuleSystem),
-		Message:   r.Message,
+		Message:   redactLogText(r.Message),
 		Details:   map[string]any{},
 	}
 
@@ -125,7 +132,7 @@ func attrString(a slog.Attr) string {
 func attrAny(a slog.Attr) any {
 	switch a.Value.Kind() {
 	case slog.KindString:
-		return a.Value.String()
+		return redactLogText(a.Value.String())
 	case slog.KindInt64:
 		return a.Value.Int64()
 	case slog.KindUint64:
@@ -138,6 +145,11 @@ func attrAny(a slog.Attr) any {
 		return a.Value.Duration().String()
 	case slog.KindTime:
 		return a.Value.Time().Format(time.RFC3339)
+	case slog.KindAny:
+		if err, ok := a.Value.Any().(error); ok {
+			return redactLogText(err.Error())
+		}
+		return a.Value.Any()
 	default:
 		return a.Value.Any()
 	}
@@ -146,11 +158,33 @@ func attrAny(a slog.Attr) any {
 func newStdoutHandler(w io.Writer, lv *slog.LevelVar) slog.Handler {
 	return slog.NewTextHandler(w, &slog.HandlerOptions{
 		Level: lv,
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey {
 				return slog.String("time", a.Value.Time().Format("15:04:05"))
 			}
-			return a
+			if len(groups) == 0 && a.Key == slog.MessageKey {
+				return slog.String(slog.MessageKey, redactLogText(a.Value.String()))
+			}
+			return redactSlogAttr(a)
 		},
 	})
+}
+
+func redactSlogAttr(a slog.Attr) slog.Attr {
+	switch a.Value.Kind() {
+	case slog.KindString:
+		a.Value = slog.StringValue(redactLogText(a.Value.String()))
+	case slog.KindAny:
+		if err, ok := a.Value.Any().(error); ok {
+			a.Value = slog.StringValue(redactLogText(err.Error()))
+		}
+	case slog.KindGroup:
+		attrs := a.Value.Group()
+		redacted := make([]slog.Attr, 0, len(attrs))
+		for _, attr := range attrs {
+			redacted = append(redacted, redactSlogAttr(attr))
+		}
+		a.Value = slog.GroupValue(redacted...)
+	}
+	return a
 }

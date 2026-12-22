@@ -1,7 +1,10 @@
 package logx
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -267,5 +270,47 @@ func TestFallbackLogIsListedAndCleanedByAge(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("过期的兜底日志应被删除, err=%v", err)
+	}
+}
+
+func TestRecordToEntryRedactsSensitiveQuery(t *testing.T) {
+	raw := `Get "https://open-api-drive.quark.cn/file?access_token=secret-access&refresh_token=secret-refresh&app_ver=1": context canceled`
+	record := slog.NewRecord(time.Now(), slog.LevelError, "操作失败", 0)
+	record.AddAttrs(slog.Any("err", errors.New(raw)), slog.String("url", raw))
+	entry := recordToEntry(record, nil, nil)
+	got, _ := entry.Details["err"].(string)
+	for _, secret := range []string{"secret-access", "secret-refresh"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("日志错误详情泄露了敏感参数：%s", got)
+		}
+	}
+	if !strings.Contains(got, "access_token=***") || !strings.Contains(got, "app_ver=1") {
+		t.Fatalf("日志应只遮蔽敏感参数并保留其它查询参数：%s", got)
+	}
+	if field, _ := entry.Details["url"].(string); strings.Contains(field, "secret-access") {
+		t.Fatalf("普通字符串字段也不能写入敏感参数：%s", field)
+	}
+}
+
+func TestStdoutAlsoRedactsSensitiveQuery(t *testing.T) {
+	var out bytes.Buffer
+	m, err := New(Options{DisableFile: true, Stdout: &out, Level: "info"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Root().Warn(
+		"请求失败?access_token=message-secret",
+		"err", errors.New(`Get "https://example.test/file?refresh_token=error-secret"`),
+		"url", "https://example.test/file?token=url-secret",
+		slog.Group("request", "url", "https://example.test/file?signature=group-secret"),
+	)
+	got := out.String()
+	for _, secret := range []string{"message-secret", "error-secret", "url-secret", "group-secret"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("stdout 日志泄露了敏感参数 %q：%s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "access_token=***") || !strings.Contains(got, "refresh_token=***") {
+		t.Fatalf("stdout 日志没有保留脱敏后的字段：%s", got)
 	}
 }
