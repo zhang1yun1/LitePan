@@ -232,12 +232,9 @@ func (s *Service) CreateRule(ctx context.Context, in RuleInput) (RuleView, error
 		TriggerConfig:  mustJSON(norm.TriggerConfig),
 		Actions:        mustJSON(norm.Actions),
 		Status:         norm.Status,
-		NextRunAt:      computeNextRun(norm.TriggerType, norm.TriggerConfig, time.Now()),
+		NextRunAt:      nextRunAtForRule(norm.TriggerType, norm.TriggerConfig, norm.Status),
 		LastRunStatus:  "",
 		LastRunMessage: "",
-	}
-	if row.TriggerType == domain.AutomationTriggerWebhook || row.Status != domain.AutomationStatusRunning {
-		row.NextRunAt = time.Time{}
 	}
 	id, err := s.rules.Create(ctx, row)
 	if err != nil {
@@ -267,10 +264,7 @@ func (s *Service) UpdateRule(ctx context.Context, id int64, in RuleInput) (RuleV
 	existing.TriggerConfig = mustJSON(norm.TriggerConfig)
 	existing.Actions = mustJSON(norm.Actions)
 	existing.Status = norm.Status
-	existing.NextRunAt = computeNextRun(norm.TriggerType, norm.TriggerConfig, time.Now())
-	if existing.TriggerType == domain.AutomationTriggerWebhook || existing.Status != domain.AutomationStatusRunning {
-		existing.NextRunAt = time.Time{}
-	}
+	existing.NextRunAt = nextRunAtForRule(norm.TriggerType, norm.TriggerConfig, norm.Status)
 	if err := s.rules.Update(ctx, existing); err != nil {
 		if rollbackErr := rollbackStrm(ctx); rollbackErr != nil {
 			s.log.Warn("回滚 STRM 调度失败", "rule_id", id, "err", rollbackErr)
@@ -325,6 +319,13 @@ func (s *Service) ListRuns(ctx context.Context, ruleID int64, limit int) ([]RunV
 		})
 	}
 	return out, nil
+}
+
+func nextRunAtForRule(triggerType string, config map[string]any, status string) time.Time {
+	if triggerType == domain.AutomationTriggerWebhook || status != domain.AutomationStatusRunning {
+		return time.Time{}
+	}
+	return computeNextRun(triggerType, config, time.Now())
 }
 
 func (s *Service) ClearRuns(ctx context.Context) (int, error) {

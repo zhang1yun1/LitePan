@@ -10,9 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"litepan/internal/cache"
 	"litepan/internal/domain"
 	"litepan/internal/file"
+	mediarules "litepan/internal/mediaorganize/rules"
 	"litepan/internal/playback"
+	"litepan/internal/settings"
 )
 
 var episodeNamePattern = regexp.MustCompile(`(?i)(` +
@@ -23,6 +26,8 @@ var episodeNamePattern = regexp.MustCompile(`(?i)(` +
 	`)`)
 
 const defaultExtensions = "mp4;mkv;avi;mov;wmv;flv;ts;m2ts;mpg;mpeg;webm;mp3;flac;aac;wav;m4a;iso"
+
+var defaultMediaExts = parseExtensions(settings.DefaultStrmExtensions)
 
 type ScanSettings struct {
 	DefaultExtensions      string
@@ -68,11 +73,12 @@ type ScanResult struct {
 }
 
 type scanScope struct {
-	parentID   string
-	relDirs    []string
-	recursive  bool
-	baseEntry  bool
-	remotePath string
+	parentID    string
+	relDirs     []string
+	recursive   bool
+	baseEntry   bool
+	autoMonitor bool
+	remotePath  string
 }
 
 type cleanupScope struct {
@@ -112,10 +118,6 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 		result.Failures = failures.Items()
 		result.fullScope = !useBranch
 	}()
-	log := deps.Log
-	if log == nil {
-		log = slog.Default()
-	}
 	rules := newScanRules(task, deps.Settings)
 
 	root := strings.TrimSpace(deps.StrmDir)
@@ -131,8 +133,9 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 	}
 	var allBranches []*domain.StrmBranch
 	if useBranch && deps.Branches != nil {
-		_, _ = deps.Branches.DeleteExpired(ctx, task.ID)
-		var err error
+		if _, err := deps.Branches.DeleteExpired(ctx, task.ID); err != nil {
+			return result, err
+		}
 		allBranches, err = deps.Branches.ListByTask(ctx, task.ID)
 		if err != nil {
 			return result, err
@@ -140,13 +143,15 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 		if err := validateMonitorBranches(task, allBranches); err != nil {
 			return result, err
 		}
+		if deps.Files != nil {
+			if err := validateMonitorBranchIdentities(ctx, task, allBranches, deps.Files); err != nil {
+				return result, err
+			}
+		}
 	}
 	scopes, branchParentIDs := buildScanScopes(task, allBranches, useBranch)
 	if len(scopes) == 0 {
-		return result, nil
-	}
-	if branchParentIDs == nil {
-		branchParentIDs = make(map[string]struct{})
+		return result, domain.Errorf(domain.CodeValidation, "没有可用分支，请添加入口分支或监控分支后再执行")
 	}
 
 	harvest := newScanHarvest()
@@ -156,7 +161,7 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 	for _, scope := range scopes {
 		if scope.baseEntry {
 			children, remoteNames, err := walkBaseBranchEntry(ctx, task, deps, scope, rules,
-				branchParentIDs, root, &harvest, log)
+				branchParentIDs, root, &harvest)
 			if err != nil {
 				return result, err
 			}
@@ -412,12 +417,25 @@ func useBranchScan(runMode string, task *domain.StrmTask) bool {
 
 func validateMonitorBranches(task *domain.StrmTask, branches []*domain.StrmBranch) error {
 	for _, branch := range branches {
-		if branch == nil || branch.BranchType == domain.StrmBranchTypeBase {
+		if branch == nil {
 			continue
 		}
-		parentID := strings.TrimSpace(branch.ParentID)
-		path := strings.TrimSpace(branch.Path)
-		relativePath := strings.Trim(strings.TrimSpace(branch.RelativePath), "/")
+		if branch.AccountID > 0 && branch.AccountID != task.AccountID {
+			return domain.Errorf(domain.CodeValidation, "监控分支所属账号与任务不一致，请删除后重新添加该监控分支")
+		}
+		parentID := strings.Trim(branch.ParentID, "/")
+		path := branch.Path
+		relativePath := strings.Trim(branch.RelativePath, "/")
+		if !branchPathWithinTask(task.Path, path) {
+			return domain.Errorf(domain.CodeValidation, "监控分支目录超出任务源目录（%s），请删除后重新添加该监控分支", path)
+		}
+		if branch.BranchType == domain.StrmBranchTypeBase &&
+			pathMatchesIgnoringSeparators(strings.Trim(task.Path, "/"), strings.Trim(path, "/")) {
+			if taskParent := strings.Trim(task.ParentID, "/"); taskParent != "" && parentID != taskParent {
+				return domain.Errorf(domain.CodeValidation, "监控分支目录与当前任务根不一致（%s），请删除后重新添加该监控分支", path)
+			}
+			continue
+		}
 		expectedRelative := branchRelativePath(task.Path, path)
 		if parentID != "" && parentID != "0" && path != "" && relativePath != "" &&
 			pathMatchesIgnoringSeparators(expectedRelative, relativePath) {
@@ -435,25 +453,93 @@ func validateMonitorBranches(task *domain.StrmTask, branches []*domain.StrmBranc
 	return nil
 }
 
-// pathMatchesIgnoringSeparators 比较两条路径字符串是否指向同一条路径。
-//
-// 同样的路径有两种等价写法：
-//  1. 按目录段拼（例：电影/2024 表示两层目录）；
-//  2. 目录名自带斜杠时按净化后的名字存（例：剧集/abc/def/ghi 里的第二段其实就是
-//     一个名为 abc/def/ghi 的目录，存成 剧集/abc_def_ghi）。
-//
-// 字符串本身分不清这两种情况（分隔符和名字里的斜杠是同一种字符），
-// 所以两边都先把分隔符折叠掉再比，只要“段内容一致”就算同一条。
-// 监控分支校验拿它比对，否则新存的分支会被误判成“监控分支目录异常”而停止扫描。
+func validateMonitorBranchIdentities(ctx context.Context, task *domain.StrmTask, branches []*domain.StrmBranch, files *file.Service) error {
+	if task == nil || strings.TrimSpace(task.ParentID) == "" {
+		return nil
+	}
+	lists := make(map[string][]domain.FileItem)
+	list := func(parentID string) ([]domain.FileItem, error) {
+		key := cache.NormalizeDirParentID(parentID)
+		if items, ok := lists[key]; ok {
+			return items, nil
+		}
+		items, err := files.List(ctx, task.AccountID, parentID, false)
+		if err == nil {
+			lists[key] = items
+		}
+		return items, err
+	}
+	for _, branch := range branches {
+		if branch == nil {
+			continue
+		}
+		parentID, err := resolveMonitorBranchDirectoryID(task, branch.RelativePath, list)
+		if err != nil {
+			if appErr, ok := domain.AsAppError(err); ok && appErr.Code == domain.CodeNotFound {
+				// 远端目录已经不存在时交给后续“失效监控分支”清理流程，不能在这里阻断整轮扫描。
+				continue
+			}
+			return domain.Errorf(domain.CodeValidation, "监控分支目录校验失败（%s）：%v", branch.Path, err)
+		}
+		if parentID != cache.NormalizeDirParentID(branch.ParentID) {
+			return domain.Errorf(
+				domain.CodeValidation,
+				"监控分支目录 ID 不属于当前任务源目录（%s），请删除后重新添加该监控分支",
+				branch.Path,
+			)
+		}
+	}
+	return nil
+}
+
+func resolveMonitorBranchDirectoryID(task *domain.StrmTask, relativePath string, list func(string) ([]domain.FileItem, error)) (string, error) {
+	parentID := cache.NormalizeDirParentID(task.ParentID)
+	relativePath = strings.Trim(relativePath, "/")
+	if relativePath == "" {
+		return parentID, nil
+	}
+	for _, part := range strings.Split(relativePath, "/") {
+		if part == "" {
+			return "", domain.Errorf(domain.CodeValidation, "监控分支相对路径不合法")
+		}
+		items, err := list(parentID)
+		if err != nil {
+			return "", err
+		}
+		var found *domain.FileItem
+		segment := SafeName(part)
+		for i := range items {
+			if !items[i].IsDir || SafeName(items[i].Name) != segment {
+				continue
+			}
+			if found != nil {
+				return "", domain.Errorf(domain.CodeValidation, "监控分支路径存在多个同名目录")
+			}
+			found = &items[i]
+		}
+		if found == nil {
+			return "", domain.Errorf(domain.CodeNotFound, "监控分支目录不存在")
+		}
+		parentID = found.ID
+	}
+	return cache.NormalizeDirParentID(parentID), nil
+}
+
+func branchPathWithinTask(taskPath, branchPath string) bool {
+	taskPath = strings.Trim(taskPath, "/")
+	branchPath = strings.Trim(branchPath, "/")
+	if taskPath == "" {
+		return true
+	}
+	return branchPath == taskPath || strings.HasPrefix(branchPath, taskPath+"/")
+}
+
+// pathMatchesIgnoringSeparators 比较显示路径和净化路径，兼容目录名中的斜杠。
 func pathMatchesIgnoringSeparators(a, b string) bool {
 	return SafeName(strings.Trim(a, "/")) == SafeName(strings.Trim(b, "/"))
 }
 
-// segmentsBelowRoot 返回 segs 中位于 rootSegs 之下的部分。
-//
-// 目录名自带斜杠时，一个名字可能在 segs 里被拆成多段（例：一个名为 abc/def/ghi
-// 的目录在路径里就是三段），所以不能按段数硬比前缀。这里按「净化后相等」找出
-// rootSegs 实际占用的段数 k，返回 segs[k:]；对不上返回 false。
+// segmentsBelowRoot 按净化后的前缀匹配根目录，避免把目录名中的斜杠当作层级。
 func segmentsBelowRoot(segs, rootSegs []string) ([]string, bool) {
 	if len(rootSegs) == 0 {
 		return segs, true
@@ -468,7 +554,7 @@ func segmentsBelowRoot(segs, rootSegs []string) ([]string, bool) {
 }
 
 func buildScanScopes(task *domain.StrmTask, branches []*domain.StrmBranch, useBranch bool) ([]scanScope, map[string]struct{}) {
-	if useBranch && len(branches) > 0 {
+	if useBranch {
 		parentIDs := make(map[string]struct{}, len(branches))
 		scopes := make([]scanScope, 0, len(branches))
 		for _, b := range branches {
@@ -492,8 +578,8 @@ func buildScanScopes(task *domain.StrmTask, branches []*domain.StrmBranch, useBr
 		}
 		return scopes, parentIDs
 	}
-	parentID := strings.TrimSpace(task.ParentID)
-	if parentID == "" {
+	parentID := task.ParentID
+	if strings.TrimSpace(parentID) == "" {
 		parentID = "0"
 	}
 	return []scanScope{{parentID: parentID, recursive: task.Recursive}}, nil
@@ -509,71 +595,60 @@ func splitRelativePath(rel string) []string {
 
 func localChildDirsWithStrm(root, outputFolder string, relDirs []string) map[string]struct{} {
 	localRoot := localTaskDir(root, outputFolder, relDirs)
-	info, err := os.Stat(localRoot)
+	info, err := os.Lstat(localRoot)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
+	entries, _ := os.ReadDir(localRoot)
 	found := make(map[string]struct{})
-	_ = filepath.WalkDir(localRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	for _, entry := range entries {
+		if entry.IsDir() && containsLocalStrm(filepath.Join(localRoot, entry.Name())) {
+			found[SafeName(entry.Name())] = struct{}{}
 		}
-		if path == localRoot {
-			return nil
-		}
-		rel, relErr := filepath.Rel(localRoot, path)
-		if relErr != nil {
-			return relErr
-		}
-		rel = filepath.ToSlash(rel)
-		first, _, _ := strings.Cut(rel, "/")
-		first = SafeName(first)
-		if first == "" {
-			return nil
-		}
-		if d.IsDir() {
-			if _, ok := found[first]; ok {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if strings.Contains(rel, "/") && strings.EqualFold(filepath.Ext(d.Name()), ".strm") {
-			found[first] = struct{}{}
-		}
-		return nil
-	})
-	if len(found) == 0 {
-		return nil
 	}
 	return found
 }
 
-func looksLikeEpisodeFile(name string, exts map[string]struct{}) bool {
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
-	if _, ok := exts[ext]; !ok {
-		return false
-	}
-	return episodeNamePattern.MatchString(name)
-}
-
-func shouldAutoAddTemporaryBranch(ctx context.Context, deps ScanDeps, task *domain.StrmTask, folderID string, exts map[string]struct{}) bool {
-	if deps.Files == nil {
-		return false
-	}
-	items, err := deps.Files.List(ctx, task.AccountID, folderID, false)
+// 分批读取，遇到第一份 STRM 就结束这部影片的查找。
+func containsLocalStrm(path string) bool {
+	dir, err := os.Open(path)
 	if err != nil {
 		return false
 	}
-	for i := range items {
-		item := items[i]
-		if item.IsDir {
-			return true
+	defer dir.Close()
+	for {
+		entries, err := dir.ReadDir(64)
+		for _, entry := range entries {
+			if entry.IsDir() {
+				if containsLocalStrm(filepath.Join(path, entry.Name())) {
+					return true
+				}
+			} else if strings.EqualFold(filepath.Ext(entry.Name()), ".strm") {
+				return true
+			}
 		}
-		if looksLikeEpisodeFile(item.Name, exts) {
-			return true
+		if err != nil {
+			return false
 		}
 	}
-	return false
+}
+
+func addTemporaryBranch(ctx context.Context, task *domain.StrmTask, deps ScanDeps, scope scanScope) {
+	branch := &domain.StrmBranch{
+		TaskID: task.ID, AccountID: task.AccountID, ParentID: scope.parentID,
+		Path: scope.remotePath, RelativePath: dirKey(scope.relDirs),
+		Recursive: true, RetentionDays: 30, ExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+		BranchType: domain.StrmBranchTypeTemporary, Source: "auto", Status: "running",
+	}
+	_, err := deps.Branches.Create(ctx, branch)
+	if deps.Log == nil {
+		return
+	}
+	if err != nil {
+		deps.Log.Warn("自动创建临时监控分支失败", "path", branch.Path, "err", err)
+		return
+	}
+	deps.Log.Debug("自动创建临时监控分支", "path", branch.Path)
 }
 
 // looksLikeNotFound 判断错误是否可视为“目录/对象不存在”。
@@ -625,7 +700,6 @@ func walkBaseBranchEntry(
 	branchParentIDs map[string]struct{},
 	strmRoot string,
 	harvest *scanHarvest,
-	log *slog.Logger,
 ) ([]scanScope, map[string]struct{}, error) {
 	state := harvest.state
 	relDirs := append([]string{}, scope.relDirs...)
@@ -666,39 +740,14 @@ func walkBaseBranchEntry(
 				markSubtreeMedia(harvest.subtreeHasMedia, childRel)
 				continue
 			}
-			childRemote := joinRemotePath(scope.remotePath, name)
-			childScope := scanScope{
-				parentID:   childID,
-				relDirs:    childRel,
-				recursive:  true,
-				remotePath: childRemote,
-			}
-			if deps.Branches != nil && shouldAutoAddTemporaryBranch(ctx, deps, task, childID, rules.mediaExts) {
-				// 必须按「净化后的目录段」拼：目录名自带斜杠时（如 abc/def/ghi），
-				// 用原始名字拼会把斜杠当层级，读回来时被拆成多层本地目录。
-				relativePath := dirKey(childRel)
-				expiresAt := time.Now().Add(30 * 24 * time.Hour)
-				branch := &domain.StrmBranch{
-					TaskID:        task.ID,
-					AccountID:     task.AccountID,
-					ParentID:      childID,
-					Path:          childRemote,
-					RelativePath:  relativePath,
-					Recursive:     true,
-					RetentionDays: 30,
-					ExpiresAt:     expiresAt,
-					BranchType:    domain.StrmBranchTypeTemporary,
-					Source:        "auto",
-					Status:        "running",
-				}
-				if _, createErr := deps.Branches.Create(ctx, branch); createErr == nil {
-					branchParentIDs[childID] = struct{}{}
-					if log != nil {
-						log.Debug("自动创建临时监控分支", "path", childRemote)
-					}
-				}
-			}
-			childScopes = append(childScopes, childScope)
+			branchParentIDs[childID] = struct{}{}
+			childScopes = append(childScopes, scanScope{
+				parentID:    childID,
+				relDirs:     childRel,
+				recursive:   true,
+				autoMonitor: deps.Branches != nil,
+				remotePath:  joinRemotePath(scope.remotePath, name),
+			})
 			continue
 		}
 		if matchesKeywordRules(name, rules.excludeFiles) {
@@ -774,6 +823,9 @@ func walkScope(
 		localHasMedia := false
 		var dirMeta []metadataItem
 		var metadataChildren []node
+		// 只用入口新发现目录的第一层判断是否追更，复用本次列目录结果。
+		detectSeries := scope.autoMonitor && n.parentID == scope.parentID
+		series := false
 		for i := range items {
 			item := items[i]
 			name := item.Name
@@ -781,6 +833,9 @@ func walkScope(
 				childNames[SafeName(name)] = struct{}{}
 				if matchesKeywordRules(name, rules.excludeDirs) {
 					continue
+				}
+				if detectSeries && !series {
+					series = mediarules.IsSeasonDirName(name) || mediarules.IsEpisodeRangeDirName(name)
 				}
 				if scope.recursive && !n.metadataOnly {
 					childDirs := append(append([]string{}, n.relDirs...), name)
@@ -798,6 +853,9 @@ func walkScope(
 			}
 			classified := rules.classify(item.ID, name, item.Size, n.relDirs)
 			if classified.hasMedia && !n.metadataOnly {
+				if detectSeries && !series {
+					series = episodeNamePattern.MatchString(name)
+				}
 				harvest.candidates = append(harvest.candidates, classified.media)
 				if deps.OnProgress != nil {
 					reportScanProgress(deps.OnProgress, ScanPhaseScan, 0, 1, dirProgressLabel(n.relDirs))
@@ -808,6 +866,9 @@ func walkScope(
 			if classified.hasMetadata {
 				dirMeta = append(dirMeta, classified.metadata)
 			}
+		}
+		if series {
+			addTemporaryBranch(ctx, task, deps, scope)
 		}
 		if scope.recursive && !n.metadataOnly {
 			recordRemoteChildren(state.remoteChildren, n.relDirs, childNames)

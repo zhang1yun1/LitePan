@@ -949,6 +949,25 @@ func TestRenamePlanDedupesSeasonDirRename(t *testing.T) {
 }
 
 func TestRenamePlanSkipsAlreadyOrganizedTVFiles(t *testing.T) {
+	checkOrganizedTVRename(t, &mockTMDB{
+		lookupFn: func(id string) map[string]any {
+			if id == "281392" {
+				return map[string]any{"id": 281392, "name": "钢铁森林", "original_name": "钢铁森林", "first_air_date": "2026-01-01"}
+			}
+			return nil
+		},
+	})
+}
+
+func TestRenamePlanSkipsAlreadyOrganizedTVFilesWhenTMDBFails(t *testing.T) {
+	checkOrganizedTVRename(t, &mockTMDB{
+		lookupErr: errors.New("tmdb lookup unavailable"),
+		searchErr: errors.New("tmdb search unavailable"),
+	})
+}
+
+func checkOrganizedTVRename(t *testing.T, tmdb *mockTMDB) {
+	t.Helper()
 	files := make([]domain.FileItem, 0, 3)
 	for i := 1; i <= 3; i++ {
 		files = append(files, domain.FileItem{
@@ -975,14 +994,7 @@ func TestRenamePlanSkipsAlreadyOrganizedTVFiles(t *testing.T) {
 		},
 		planner.Settings{"mo_tmdb_api_key": "test-key"},
 		"task-test",
-		&mockTMDB{
-			lookupFn: func(id string) map[string]any {
-				if id == "281392" {
-					return map[string]any{"id": 281392, "name": "钢铁森林", "original_name": "钢铁森林", "first_air_date": "2026-01-01"}
-				}
-				return nil
-			},
-		},
+		tmdb,
 		func(string) {},
 		nil,
 		func() error { return nil },
@@ -1401,58 +1413,6 @@ func TestRenamePlanMovesStructuredScatteredMovieIntoTMDBDir(t *testing.T) {
 	}
 	if !hasTMDBDir || !hasFileMove {
 		t.Fatalf("want scattered movie moved into tmdb directory, hasDir=%v hasMove=%v actions=%+v skipped=%+v", hasTMDBDir, hasFileMove, plan.Actions, plan.Skipped)
-	}
-}
-
-func TestRenamePlanSkipsAlreadyOrganizedTVFilesWhenTMDBFails(t *testing.T) {
-	files := make([]domain.FileItem, 0, 3)
-	for i := 1; i <= 3; i++ {
-		files = append(files, domain.FileItem{
-			ID:   fmt.Sprintf("ep%02d", i),
-			Name: fmt.Sprintf("钢铁森林 (2026) S01E%02d [2160p H.265 DDP 5.1].mkv", i),
-		})
-	}
-	fs := &mockFS{dirs: map[string][]domain.FileItem{
-		"root":    {{ID: "show", Name: "钢铁森林 (2026) {tmdb-281392}", IsDir: true}},
-		"show":    {{ID: "season1", Name: "Season 01", IsDir: true}},
-		"season1": files,
-	}}
-	p := planner.New(
-		context.Background(),
-		fs,
-		1,
-		planner.TaskConfig{
-			TargetDirectoryID: "root",
-			ActionType:        "rename",
-			MediaType:         "auto",
-			RenameMarker:      "off",
-			UseTMDB:           true,
-			Recursive:         true,
-		},
-		planner.Settings{"mo_tmdb_api_key": "test-key"},
-		"task-test",
-		&mockTMDB{
-			lookupErr: errors.New("tmdb lookup unavailable"),
-			searchErr: errors.New("tmdb search unavailable"),
-		},
-		func(string) {},
-		nil,
-		func() error { return nil },
-	)
-	plan, err := p.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plan.Actions) != 0 {
-		t.Fatalf("want no actions for already organized files, got %+v", plan.Actions)
-	}
-	if len(plan.Skipped) != len(files) {
-		t.Fatalf("want %d skipped files, got %d: %+v", len(files), len(plan.Skipped), plan.Skipped)
-	}
-	for _, item := range plan.Skipped {
-		if item["reason"] != "已整理" {
-			t.Fatalf("skip reason = %v, want 已整理", item["reason"])
-		}
 	}
 }
 
@@ -2148,61 +2108,26 @@ func TestMovePlanDeletesEmptyCategoryDirsAfterWholeAndFileMoves(t *testing.T) {
 }
 
 func TestMovePlanToleratesFetchTVSeasonsFailureForOrganizedTV(t *testing.T) {
-	filename := "钢铁森林 (2026) S01E01 [2160p H.265 DDP 5.1].mkv"
-	fs := &mockFS{dirs: map[string][]domain.FileItem{
-		"root": {
-			{ID: "show", Name: "钢铁森林 (2026) {tmdb-281392}", IsDir: true},
-			{ID: "target", Name: "新目标", IsDir: true},
+	checkOrganizedTVMove(t, &mockTMDB{
+		lookupFn: func(id string) map[string]any {
+			if id == "281392" {
+				return map[string]any{"id": 281392, "name": "钢铁森林", "original_name": "钢铁森林", "first_air_date": "2026-01-01"}
+			}
+			return nil
 		},
-		"show":    {{ID: "season1", Name: "Season 01", IsDir: true}},
-		"season1": {{ID: "ep01", Name: filename}},
-		"target":  {},
-	}}
-	p := planner.New(
-		context.Background(),
-		fs,
-		1,
-		planner.TaskConfig{
-			TargetDirectoryID: "root",
-			TargetRootID:      "target",
-			ActionType:        "move",
-			MediaType:         "auto",
-			RenameMarker:      "off",
-			UseTMDB:           true,
-			Recursive:         true,
-		},
-		planner.Settings{"mo_tmdb_api_key": "test-key"},
-		"task-test",
-		&mockTMDB{
-			lookupFn: func(id string) map[string]any {
-				if id == "281392" {
-					return map[string]any{"id": 281392, "name": "钢铁森林", "original_name": "钢铁森林", "first_air_date": "2026-01-01"}
-				}
-				return nil
-			},
-			seasonsErr: errors.New("seasons api down"),
-		},
-		func(string) {},
-		nil,
-		func() error { return nil },
-	)
-	plan, err := p.Build()
-	if err != nil {
-		t.Fatalf("organized move plan should tolerate seasons failure: %v", err)
-	}
-	var fileAction *moplan.PlanAction
-	for i := range plan.Actions {
-		if plan.Actions[i].SourceID == "ep01" {
-			fileAction = &plan.Actions[i]
-			break
-		}
-	}
-	if fileAction == nil {
-		t.Fatalf("expected file move action, actions=%+v", plan.Actions)
-	}
+		seasonsErr: errors.New("seasons api down"),
+	})
 }
 
 func TestMovePlanToleratesTMDBSearchFailureWhenOrganizedIDPreserved(t *testing.T) {
+	checkOrganizedTVMove(t, &mockTMDB{
+		lookupErr: errors.New("lookup down"),
+		searchErr: errors.New("search down"),
+	})
+}
+
+func checkOrganizedTVMove(t *testing.T, tmdb *mockTMDB) {
+	t.Helper()
 	filename := "钢铁森林 (2026) S01E01 [2160p H.265 DDP 5.1].mkv"
 	fs := &mockFS{dirs: map[string][]domain.FileItem{
 		"root": {
@@ -2228,17 +2153,14 @@ func TestMovePlanToleratesTMDBSearchFailureWhenOrganizedIDPreserved(t *testing.T
 		},
 		planner.Settings{"mo_tmdb_api_key": "test-key"},
 		"task-test",
-		&mockTMDB{
-			lookupErr: errors.New("lookup down"),
-			searchErr: errors.New("search down"),
-		},
+		tmdb,
 		func(string) {},
 		nil,
 		func() error { return nil },
 	)
 	plan, err := p.Build()
 	if err != nil {
-		t.Fatalf("organized move plan should preserve existing tmdb id when lookup/search fail: %v", err)
+		t.Fatal(err)
 	}
 	var fileAction *moplan.PlanAction
 	for i := range plan.Actions {

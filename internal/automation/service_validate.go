@@ -14,6 +14,10 @@ type indexedValidationTask[T any] struct {
 	task  *T
 }
 
+func actionIssue(index int, actionType, message string) ValidationIssue {
+	return ValidationIssue{Level: "error", Message: message, ActionIndex: index, ActionType: actionType}
+}
+
 func (s *Service) ValidateRule(ctx context.Context, actions []RuleAction) (ValidationResult, error) {
 	return s.validateRule(ctx, actions, nil)
 }
@@ -33,28 +37,28 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 		case domain.AutomationActionOrganize:
 			taskID := parseOrganizeActionParams(action.Params).taskID
 			if triggerTask != nil && triggerTask.ID == taskID {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "执行动作不能再次运行触发该规则的整理任务", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "执行动作不能再次运行触发该规则的整理任务"))
 				continue
 			}
 			if taskID == "" {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "未选择整理任务", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "未选择整理任务"))
 				continue
 			}
 			task := loadValidationTask(ctx, organizeTasks, taskID, s.organize.GetTask)
 			if task == nil {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "整理任务不存在", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "整理任务不存在"))
 				continue
 			}
 			organizeActions = append(organizeActions, indexedValidationTask[domain.MediaOrganizeTask]{index: index, task: task})
 		case domain.AutomationActionStrm:
 			taskID := parseStrmScanParams(action.Params).taskID
 			if taskID <= 0 {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "未选择 STRM 任务", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "未选择 STRM 任务"))
 				continue
 			}
 			task := loadValidationTask(ctx, strmTasks, taskID, s.strm.GetTask)
 			if task == nil {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "STRM 任务不存在", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "STRM 任务不存在"))
 				continue
 			}
 			strmActions = append(strmActions, indexedValidationTask[domain.StrmTask]{index: index, task: task})
@@ -62,49 +66,49 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 			params := parseStrmScrapeActionParams(action.Params)
 			taskID := params.taskID
 			if taskID <= 0 {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "未选择 STRM 任务", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "未选择 STRM 任务"))
 				continue
 			}
 			if loadValidationTask(ctx, strmTasks, taskID, s.strm.GetTask) == nil {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "STRM 任务不存在", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "STRM 任务不存在"))
 				continue
 			}
 			if mode := params.writeMode; mode != "" &&
 				mode != strmscrape.WriteModeMissingOnly && mode != strmscrape.WriteModeOverwrite {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "写入策略无效", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "写入策略无效"))
 			}
 			if params.invalidFailurePolicy {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "联动中断条件无效", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "联动中断条件无效"))
 			}
 		case domain.AutomationActionCacheClear:
 			if index >= lastScanAction {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "刷新目录后面需要有整理任务或 STRM 任务", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "刷新目录后面需要有整理任务或 STRM 任务"))
 			}
 		case domain.AutomationActionEmbyRefresh, domain.AutomationActionEmbyCompleteMediaInfo:
 			params := parseEmbyActionParams(action.Params)
 			if params.mode != "global" && params.mode != "library" {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "Emby/Jellyfin 执行范围无效", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "Emby/Jellyfin 执行范围无效"))
 				continue
 			}
 			if params.mode == "library" && params.libraryID == "" {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "请选择 Emby/Jellyfin 媒体库", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "请选择 Emby/Jellyfin 媒体库"))
 				continue
 			}
 			if s.emby == nil || !s.hasEmbyConfig(params.configID) {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "所选 Emby/Jellyfin 配置不存在", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "所选 Emby/Jellyfin 配置不存在"))
 			}
 		case domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata:
 			if s.fnos == nil || !s.fnos.ManagementConfigured() {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "请先在飞牛影视反代中配置管理权限", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "请先在飞牛影视反代中配置管理权限"))
 				continue
 			}
 			params := parseFnosLibraryActionParams(action.Params)
 			if params.libraryID == "" {
-				issues = append(issues, ValidationIssue{Level: "error", Message: "请选择飞牛影视媒体库", ActionIndex: index, ActionType: action.Type})
+				issues = append(issues, actionIssue(index, action.Type, "请选择飞牛影视媒体库"))
 			}
 			if action.Type == domain.AutomationActionFnosRefreshMetadata {
 				if params.refreshMode != 0 && params.refreshMode != 1 {
-					issues = append(issues, ValidationIssue{Level: "error", Message: "飞牛影视元数据刷新方式无效", ActionIndex: index, ActionType: action.Type})
+					issues = append(issues, actionIssue(index, action.Type, "飞牛影视元数据刷新方式无效"))
 				}
 			}
 		}
@@ -280,9 +284,6 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 			return in, err
 		}
 		in.TriggerConfig = map[string]any{"task_id": params.taskID, "max_risk_percent": params.maxRiskPercent}
-	}
-	if in.Status == "" {
-		in.Status = domain.AutomationStatusRunning
 	}
 	if in.Status != domain.AutomationStatusRunning && in.Status != domain.AutomationStatusPaused {
 		in.Status = domain.AutomationStatusRunning

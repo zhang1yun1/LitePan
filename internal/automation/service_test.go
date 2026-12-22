@@ -229,25 +229,28 @@ func TestComputeNextRunAdvancedMonthlySkipsMissingDay(t *testing.T) {
 	}
 }
 
-func TestAdvanceNextRunIntervalKeepsSameDaySlotsThenResetsToNextAnchor(t *testing.T) {
+func TestAdvanceNextRunInterval(t *testing.T) {
 	t.Parallel()
-
 	loc := time.FixedZone("UTC+8", 8*3600)
-	cfg := map[string]any{
-		"start_time":     "13:00",
-		"interval_hours": 5,
-	}
-
-	got := advanceNextRun(domain.AutomationTriggerInterval, cfg, time.Date(2026, 7, 31, 13, 0, 0, 0, loc))
-	want := time.Date(2026, 7, 31, 18, 0, 0, 0, loc)
-	if !got.Equal(want) {
-		t.Fatalf("同日下一档 = %v, want %v", got, want)
-	}
-
-	got = advanceNextRun(domain.AutomationTriggerInterval, cfg, time.Date(2026, 7, 31, 23, 0, 0, 0, loc))
-	want = time.Date(2026, 8, 1, 13, 0, 0, 0, loc)
-	if !got.Equal(want) {
-		t.Fatalf("跨天后应回到次日锚点，got %v want %v", got, want)
+	start := time.Date(2026, 7, 31, 13, 0, 0, 0, loc)
+	for _, tt := range []struct {
+		name  string
+		from  time.Time
+		hours int
+		want  time.Time
+	}{
+		{"同日下一档", start, 5, start.Add(5 * time.Hour)},
+		{"跨天回到锚点", start.Add(10 * time.Hour), 5, start.AddDate(0, 0, 1)},
+		{"25 小时", start, 25, start.Add(25 * time.Hour)},
+		{"72 小时", start, 72, start.AddDate(0, 0, 3)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := map[string]any{"start_time": "13:00", "interval_hours": tt.hours}
+			got := advanceNextRun(domain.AutomationTriggerInterval, cfg, tt.from)
+			if !got.Equal(tt.want) {
+				t.Fatalf("下一档 = %v，期望 %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -614,6 +617,32 @@ func (f organizeTriggerFixture) Apply(_ context.Context, plan *mediaorganize.Pla
 		plan.Actions[i].Status = "done"
 	}
 	return f.err
+}
+
+type failingOrganizePlanner struct{}
+
+func (failingOrganizePlanner) Build(context.Context, string, *domain.MediaOrganizeTask, map[string]any, map[string]any, mediaorganize.PlannerHooks) (*mediaorganize.Plan, error) {
+	return nil, errors.New("planner down")
+}
+
+func TestRunOrganizeDoesNotReusePreviousSuccessWhenPersistenceFails(t *testing.T) {
+	task := &domain.MediaOrganizeTask{
+		ID: "stale-success", TaskName: "同秒重跑", AccountID: 1,
+		Config: mustJSON(map[string]any{"action_type": "rename", "rename_marker": "off"}),
+		Status: domain.MediaOrganizeStatusIdle, LastRunAt: time.Now(),
+		LastRunResult: json.RawMessage(`{"total":1,"failed":0}`),
+	}
+	organize := mediaorganize.NewService(mediaorganize.ServiceOptions{
+		Repo: newMediaOrganizeTaskRepo(task), DataDir: t.TempDir(), Planner: failingOrganizePlanner{},
+	})
+	service := New(Options{Organize: organize})
+	result := service.runOrganize(context.Background(), organizeActionParams{taskID: "stale-success", maxRiskPercent: 30})
+	if success, _ := result["success"].(bool); success {
+		t.Fatalf("同秒重跑规划失败且写库失败时不应沿用上轮成功：%+v", result)
+	}
+	if result["status"] == "success" {
+		t.Fatalf("同秒重跑失败不应返回 success：%+v", result)
+	}
 }
 
 func TestManualOrganizeCompletionTriggersAutomation(t *testing.T) {

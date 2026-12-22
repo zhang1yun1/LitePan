@@ -142,27 +142,22 @@ func (s *Service) executeAction(ctx context.Context, action preparedAction, foll
 	case domain.AutomationActionFnosRefreshMetadata:
 		return s.runFnosLibraryAction(ctx, parseFnosLibraryActionParams(action.Params), true)
 	default:
-		return map[string]any{"status": "failed", "success": false, "message": "动作类型不支持"}
+		return actionFailure("动作类型不支持")
 	}
 }
 
 func (s *Service) runCacheClear(ctx context.Context, following []preparedAction) map[string]any {
 	if s.files == nil {
-		return map[string]any{"status": "failed", "success": false, "message": "文件服务未就绪"}
+		return actionFailure("文件服务未就绪")
 	}
 	accountIDs := s.collectCacheClearAccountIDs(ctx, following)
 	if len(accountIDs) == 0 {
-		return map[string]any{"status": "failed", "success": false, "message": "刷新目录后面需要有整理任务或 STRM 任务"}
+		return actionFailure("刷新目录后面需要有整理任务或 STRM 任务")
 	}
 	for _, accountID := range accountIDs {
 		s.files.InvalidateDirectoryCaches(accountID)
 	}
-	return map[string]any{
-		"status":  "success",
-		"success": true,
-		"message": fmt.Sprintf("已刷新 %d 个账号的目录缓存", len(accountIDs)),
-		"data":    map[string]any{"account_ids": accountIDs},
-	}
+	return actionResult("success", true, fmt.Sprintf("已刷新 %d 个账号的目录缓存", len(accountIDs)), map[string]any{"account_ids": accountIDs})
 }
 
 func (s *Service) collectCacheClearAccountIDs(ctx context.Context, actions []preparedAction) []int64 {
@@ -212,57 +207,52 @@ func (s *Service) runDelay(ctx context.Context, seconds int) map[string]any {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return map[string]any{"status": "failed", "success": false, "message": "等待被取消"}
+		return actionFailure("等待被取消")
 	case <-timer.C:
-		return map[string]any{"status": "success", "success": true, "message": fmt.Sprintf("已等待 %d 秒", seconds), "data": map[string]any{"seconds": seconds}}
+		return actionResult("success", true, fmt.Sprintf("已等待 %d 秒", seconds), map[string]any{"seconds": seconds})
 	}
 }
 
 func (s *Service) runOrganize(ctx context.Context, params organizeActionParams) map[string]any {
 	taskID := params.taskID
 	if taskID == "" {
-		return map[string]any{"status": "failed", "success": false, "message": "未选择整理任务"}
+		return actionFailure("未选择整理任务")
 	}
 	task, err := s.organize.GetTask(ctx, taskID)
 	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+		return actionFailure(err.Error())
 	}
 	if s.organize.IsRunning(taskID) {
-		return map[string]any{"status": "failed", "success": false, "message": "整理任务正在执行中"}
+		return actionFailure("整理任务正在执行中")
 	}
-	startedAt := time.Now()
-	if _, err := s.organize.RunTaskForAutomation(ctx, taskID); err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+	started, err := s.organize.RunTaskForAutomation(ctx, taskID)
+	if err != nil {
+		return actionFailure(err.Error())
 	}
+	runVersion, _ := started["run_version"].(uint64)
 	for s.organize.IsRunning(taskID) {
 		select {
 		case <-ctx.Done():
-			return map[string]any{"status": "failed", "success": false, "message": "整理任务等待被取消"}
+			return actionFailure("整理任务等待被取消")
 		case <-time.After(2 * time.Second):
 		}
 	}
-	updated, err := s.organize.GetTask(ctx, taskID)
-	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+	version, status, summary, ok := s.organize.TaskRunOutcome(taskID)
+	runCompleted := ok && version == runVersion && status != domain.MediaOrganizeStatusError
+	if !ok || version != runVersion {
+		summary = map[string]any{}
 	}
-	summary := decodeMap(updated.LastRunResult)
-	fresh := !updated.LastRunAt.IsZero() && !updated.LastRunAt.Before(startedAt.Add(-time.Second))
-	outcome := evaluateOrganizeAction(summary, params.maxRiskPercent, fresh && updated.Status != domain.MediaOrganizeStatusError)
-	return map[string]any{
-		"status":  ternaryStatus(outcome.success),
-		"success": outcome.success,
-		"message": outcome.message,
-		"data": map[string]any{
-			"task_id":          task.ID,
-			"name":             task.TaskName,
-			"summary":          summary,
-			"risk_percent":     outcome.riskPercent,
-			"max_risk_percent": outcome.maxRiskPercent,
-			"abnormal_skipped": outcome.abnormalSkipped,
-			"normal_skipped":   outcome.normalSkipped,
-			"risk_total":       outcome.riskTotal,
-		},
-	}
+	outcome := evaluateOrganizeAction(summary, params.maxRiskPercent, runCompleted)
+	return actionResult(ternaryStatus(outcome.success), outcome.success, outcome.message, map[string]any{
+		"task_id":          task.ID,
+		"name":             task.TaskName,
+		"summary":          summary,
+		"risk_percent":     outcome.riskPercent,
+		"max_risk_percent": outcome.maxRiskPercent,
+		"abnormal_skipped": outcome.abnormalSkipped,
+		"normal_skipped":   outcome.normalSkipped,
+		"risk_total":       outcome.riskTotal,
+	})
 }
 
 type organizeActionOutcome struct {
@@ -319,65 +309,64 @@ func evaluateOrganizeAction(summary map[string]any, maxRisk int, runCompleted bo
 func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string]any {
 	taskID := params.taskID
 	if taskID <= 0 {
-		return map[string]any{"status": "failed", "success": false, "message": "未选择 STRM 任务"}
+		return actionFailure("未选择 STRM 任务")
 	}
-	if _, err := s.strm.GetTask(ctx, taskID); err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+	task, beforeRun, err := s.strm.RunTaskNowWithVersion(ctx, taskID, params.runMode, domain.StrmRunAutomation)
+	if err != nil {
+		return actionFailure(err.Error())
 	}
-	startedAt := time.Now()
-	if _, err := s.strm.RunTaskNow(ctx, taskID, params.runMode, domain.StrmRunAutomation); err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
-	}
-	for s.strm.IsTaskRunning(taskID) {
+	for {
+		completed, active, outcome, ok := s.strm.TaskRunOutcome(taskID)
+		if completed > beforeRun {
+			if !ok {
+				return actionFailure("STRM 任务未正常完成")
+			}
+			success := outcome.Success
+			message := "STRM 任务执行完成"
+			if !success {
+				if outcome.LastScanStatus == "stopped" {
+					message = "STRM 任务已停止"
+				} else if msg := strings.TrimSpace(outcome.ErrorMessage); msg != "" {
+					message = msg
+				} else {
+					message = "STRM 任务执行失败"
+				}
+			}
+			return actionResult(ternaryStatus(success), success, message, map[string]any{
+				"task_id":          task.ID,
+				"name":             task.Name,
+				"last_scan_status": outcome.LastScanStatus,
+			})
+		}
+		if !active {
+			return actionFailure("STRM 任务未执行或已停止")
+		}
 		select {
 		case <-ctx.Done():
-			return map[string]any{"status": "failed", "success": false, "message": "STRM 任务等待被取消"}
-		case <-time.After(2 * time.Second):
+			return actionFailure("STRM 任务等待被取消")
+		case <-time.After(200 * time.Millisecond):
 		}
-	}
-	updated, err := s.strm.GetTask(ctx, taskID)
-	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
-	}
-	success := !updated.LastScan.IsZero() && !updated.LastScan.Before(startedAt.Add(-time.Second)) && updated.LastScanStatus != "failed"
-	message := "STRM 任务执行完成"
-	if !success {
-		if msg := strings.TrimSpace(updated.ErrorMessage); msg != "" {
-			message = msg
-		} else {
-			message = "STRM 任务执行失败"
-		}
-	}
-	return map[string]any{
-		"status":  ternaryStatus(success),
-		"success": success,
-		"message": message,
-		"data": map[string]any{
-			"task_id":          updated.ID,
-			"name":             updated.Name,
-			"last_scan_status": updated.LastScanStatus,
-		},
 	}
 }
 
 func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionParams) map[string]any {
 	if s.strmScrape == nil {
-		return map[string]any{"status": "failed", "success": false, "message": "STRM 刮削服务未就绪"}
+		return actionFailure("STRM 刮削服务未就绪")
 	}
 	taskID := params.taskID
 	if taskID <= 0 {
-		return map[string]any{"status": "failed", "success": false, "message": "未选择 STRM 任务"}
+		return actionFailure("未选择 STRM 任务")
 	}
 	task, err := s.strm.GetTask(ctx, taskID)
 	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+		return actionFailure(err.Error())
 	}
 	req := strmscrape.RunRequest{
 		StrmTaskID: taskID,
 		WriteMode:  params.writeMode,
 	}
 	if err := s.strmScrape.RunAsync(ctx, req); err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+		return actionFailure(err.Error())
 	}
 	for {
 		progress := s.strmScrape.GetProgress()
@@ -396,24 +385,19 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 			} else if status == "partial" {
 				message = fmt.Sprintf("%s（按设置继续联动）", message)
 			}
-			return map[string]any{
-				"status":  status,
-				"success": success,
-				"message": message,
-				"data": map[string]any{
-					"task_id":        task.ID,
-					"name":           task.Name,
-					"total":          progress.Total,
-					"done":           progress.Done,
-					"skipped":        progress.Skipped,
-					"failed":         progress.Failed,
-					"failure_policy": params.failurePolicy,
-				},
-			}
+			return actionResult(status, success, message, map[string]any{
+				"task_id":        task.ID,
+				"name":           task.Name,
+				"total":          progress.Total,
+				"done":           progress.Done,
+				"skipped":        progress.Skipped,
+				"failed":         progress.Failed,
+				"failure_policy": params.failurePolicy,
+			})
 		}
 		select {
 		case <-ctx.Done():
-			return map[string]any{"status": "failed", "success": false, "message": "本地 STRM 元数据生成等待被取消"}
+			return actionFailure("本地 STRM 元数据生成等待被取消")
 		case <-time.After(2 * time.Second):
 		}
 	}
@@ -436,7 +420,7 @@ func strmScrapeOutcome(progress strmscrape.Progress, policy string) (string, boo
 
 func (s *Service) runEmbyRefresh(ctx context.Context, params embyActionParams) map[string]any {
 	if s.emby == nil {
-		return map[string]any{"status": "failed", "success": false, "message": "Emby/Jellyfin 服务未就绪"}
+		return actionFailure("Emby/Jellyfin 服务未就绪")
 	}
 	req := embyproxy.RefreshRequest{
 		ConfigID:  params.configID,
@@ -445,30 +429,25 @@ func (s *Service) runEmbyRefresh(ctx context.Context, params embyActionParams) m
 	}
 	result, err := s.emby.RefreshLibrary(ctx, req)
 	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+		return actionFailure(err.Error())
 	}
 	message := "已通知 Emby/Jellyfin 扫描全部媒体库"
 	if result.Mode == "library" && result.LibraryName != "" {
 		message = "已通知 Emby/Jellyfin 扫描媒体库：" + result.LibraryName
 	}
-	return map[string]any{
-		"status":  "success",
-		"success": true,
-		"message": message,
-		"data": map[string]any{
-			"emby_id":      result.ConfigID,
-			"emby_name":    result.ConfigName,
-			"mode":         result.Mode,
-			"task_id":      result.TaskID,
-			"library_id":   result.LibraryID,
-			"library_name": result.LibraryName,
-		},
-	}
+	return actionResult("success", true, message, map[string]any{
+		"emby_id":      result.ConfigID,
+		"emby_name":    result.ConfigName,
+		"mode":         result.Mode,
+		"task_id":      result.TaskID,
+		"library_id":   result.LibraryID,
+		"library_name": result.LibraryName,
+	})
 }
 
 func (s *Service) runEmbyCompleteMediaInfo(ctx context.Context, params embyActionParams) map[string]any {
 	if s.emby == nil {
-		return map[string]any{"status": "failed", "success": false, "message": "Emby/Jellyfin 服务未就绪"}
+		return actionFailure("Emby/Jellyfin 服务未就绪")
 	}
 	result, err := s.emby.CompleteMediaInfo(ctx, embyproxy.CompleteMediaInfoRequest{
 		ConfigID:  params.configID,
@@ -476,7 +455,7 @@ func (s *Service) runEmbyCompleteMediaInfo(ctx context.Context, params embyActio
 		LibraryID: params.libraryID,
 	})
 	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+		return actionFailure(err.Error())
 	}
 	status, success := "success", true
 	message := fmt.Sprintf("已检查 %d 个条目，补全 %d 个", result.Scanned, result.Completed)
@@ -502,12 +481,12 @@ func (s *Service) runEmbyCompleteMediaInfo(ctx context.Context, params embyActio
 			status, success = "failed", false
 		}
 	}
-	return map[string]any{"status": status, "success": success, "message": message, "data": result}
+	return actionResult(status, success, message, result)
 }
 
 func (s *Service) runFnosLibraryAction(ctx context.Context, params fnosLibraryActionParams, refreshMetadata bool) map[string]any {
 	if s.fnos == nil {
-		return map[string]any{"status": "failed", "success": false, "message": "飞牛影视服务未就绪"}
+		return actionFailure("飞牛影视服务未就绪")
 	}
 	var err error
 	message := "已通知飞牛影视扫描媒体库"
@@ -521,12 +500,12 @@ func (s *Service) runFnosLibraryAction(ctx context.Context, params fnosLibraryAc
 		err = s.fnos.ScanLibrary(ctx, params.libraryID)
 	}
 	if err != nil {
-		return map[string]any{"status": "failed", "success": false, "message": err.Error()}
+		return actionFailure(err.Error())
 	}
 	if params.libraryName != "" {
 		message += "：" + params.libraryName
 	}
-	return map[string]any{"status": "success", "success": true, "message": message, "data": map[string]any{"library_id": params.libraryID, "library_name": params.libraryName}}
+	return actionResult("success", true, message, map[string]any{"library_id": params.libraryID, "library_name": params.libraryName})
 }
 
 type submitRunResult struct {

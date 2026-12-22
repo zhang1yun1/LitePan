@@ -122,9 +122,6 @@ func metaFileExtension(name string, metaExts map[string]struct{}) string {
 		if _, ok := metaExts[combined]; ok {
 			return combined
 		}
-		if _, ok := metaExts[suffix]; ok {
-			return suffix
-		}
 	}
 	return ""
 }

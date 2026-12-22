@@ -302,12 +302,7 @@ func relativeDisplayDirs(taskPath, currentPath string) ([]string, bool) {
 	return strings.Split(rel, "/"), true
 }
 
-// matchTaskForCurrentDirectory 找到当前目录命中的任务，并算出它相对该任务根的目录段。
-//
-// 优先用前端传上来的「目录段数组」：显示路径是用 "/" 拼起来的字符串，目录名自带
-// 斜杠时（例：一个名为 abc/def/ghi 的目录）和三层目录长得一模一样，按字符串相减
-// 会把一个目录名拆成多层，本地就会建出多层目录、并在那个错目录里删文件。
-// 拿不到数组时才退回按显示路径相减（兼容旧前端）。
+// matchTaskForCurrentDirectory 优先使用目录段保留名称中的斜杠，旧客户端才按显示路径匹配。
 func matchTaskForCurrentDirectory(tasks []*domain.StrmTask, currentPath string, currentDirs []string) (*domain.StrmTask, []string) {
 	if len(currentDirs) > 0 {
 		return matchTaskForDirSegments(tasks, currentDirs)
