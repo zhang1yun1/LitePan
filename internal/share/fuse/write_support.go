@@ -68,7 +68,7 @@ func (d *cloudDir) Create(ctx context.Context, name string, flags uint32, _ uint
 		name:        name,
 		tempPath:    tmpPath,
 		modTime:     time.Now(),
-		parentID:    d.item.ID,
+		parentID:    d.id(),
 		displayPath: d.targetDisplayPath(),
 	}
 	child := d.NewPersistentInode(ctx, node, fs.StableAttr{
@@ -85,8 +85,8 @@ func (d *cloudDir) Create(ctx context.Context, name string, flags uint32, _ uint
 		node:              node,
 		uploads:           d.b.deps.Uploads,
 		accountID:         d.b.accountID(),
-		parentID:          d.item.ID,
-		targetDisplayPath: d.targetDisplayPath(),
+		parentID:          node.parentID,
+		targetDisplayPath: node.displayPath,
 		fileName:          name,
 		tempPath:          tmpPath,
 		file:              tmp,

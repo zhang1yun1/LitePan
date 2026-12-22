@@ -11,6 +11,27 @@ import (
 	"testing"
 )
 
+func TestCleanRequestPath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/emby/videos/5880/stream", "/emby/videos/5880/stream"},
+		{"//emby/videos/5880/stream", "/emby/videos/5880/stream"},
+		{"/emby//Items/5880/PlaybackInfo", "/emby/Items/5880/PlaybackInfo"},
+		{"//emby/电影/5880/stream", "/emby/电影/5880/stream"},
+		{"//web/modules/htmlvideoplayer/basehtmlplayer.js", "/web/modules/htmlvideoplayer/basehtmlplayer.js"},
+		{"/", "/"},
+		{"", ""},
+		{"/literal%20space//path", "/literal%20space/path"},
+	}
+	for _, tc := range cases {
+		if got := CleanRequestPath(tc.in); got != tc.want {
+			t.Errorf("CleanRequestPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestIsUpgradeRequest(t *testing.T) {
 	if IsUpgradeRequest(nil) {
 		t.Fatal("nil 不应判定为升级请求")
