@@ -35,6 +35,26 @@ type stagingFile struct {
 	taskID  string
 }
 
+func (f *stagingFile) uploadCompleted(ctx context.Context) bool {
+	f.mu.RLock()
+	taskID, uploads := f.taskID, f.uploads
+	f.mu.RUnlock()
+	if taskID == "" || uploads == nil {
+		return false
+	}
+	task, ok := uploads.Get(ctx, taskID)
+	return ok && task != nil && (task.Status == upload.StatusSuccess || task.Status == upload.StatusSkipped)
+}
+
+func (d *cloudDir) retireCompletedStaging(ctx context.Context, name string, ch *fs.Inode) bool {
+	st, ok := ch.Operations().(*stagingFile)
+	if !ok || !st.uploadCompleted(ctx) {
+		return false
+	}
+	d.RmChild(name)
+	return true
+}
+
 var (
 	_ fs.NodeGetattrer = (*stagingFile)(nil)
 	_ fs.NodeOpener    = (*stagingFile)(nil)

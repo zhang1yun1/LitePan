@@ -88,12 +88,14 @@ func (d *cloudDir) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	// 先查本会话内存节点：刚创建、尚未在网盘列表可见的 staging 文件与新建目录优先命中。
 	if ch := d.GetChild(name); ch != nil {
 		if n, ok := ch.Operations().(*stagingFile); ok {
-			var a fuse.AttrOut
-			if errno := n.Getattr(ctx, nil, &a); errno != 0 {
-				return nil, errno
+			if !d.retireCompletedStaging(ctx, name, ch) {
+				var a fuse.AttrOut
+				if errno := n.Getattr(ctx, nil, &a); errno != 0 {
+					return nil, errno
+				}
+				out.Attr = a.Attr
+				return ch, 0
 			}
-			out.Attr = a.Attr
-			return ch, 0
 		}
 		if item := remoteItem(ch); item != nil {
 			fillEntryAttr(out, d.b, d.b.snapshot(item))
@@ -164,7 +166,9 @@ func (d *cloudDir) Unlink(ctx context.Context, name string) syscall.Errno {
 	}
 	if ch := d.GetChild(name); ch != nil {
 		if st, ok := ch.Operations().(*stagingFile); ok {
-			return d.unlinkStaging(st)
+			if !d.retireCompletedStaging(ctx, name, ch) {
+				return d.unlinkStaging(st)
+			}
 		}
 	}
 	item, errno := d.lookupChildItem(ctx, name)
@@ -255,22 +259,27 @@ func (d *cloudDir) Rename(ctx context.Context, name string, newParent fs.InodeEm
 	// 源优先取本会话内存节点：刚创建、尚未在网盘列表可见的 staging 文件与新建目录。
 	if src := d.GetChild(name); src != nil {
 		if st, ok := src.Operations().(*stagingFile); ok {
-			return d.renameStaging(ctx, st, targetDir, newName)
+			if !d.retireCompletedStaging(ctx, name, src) {
+				return d.renameStaging(ctx, st, targetDir, newName)
+			}
+			src = d.GetChild(name)
 		}
-		if cached := remoteItem(src); cached != nil {
-			old := d.b.snapshot(cached)
-			updated, errno := d.renameRemote(ctx, old, targetDir, newName)
-			if errno != 0 {
-				return errno
+		if src != nil {
+			if cached := remoteItem(src); cached != nil {
+				old := d.b.snapshot(cached)
+				updated, errno := d.renameRemote(ctx, old, targetDir, newName)
+				if errno != 0 {
+					return errno
+				}
+				d.b.itemMu.Lock()
+				// 仅更新位置，保留 Open 并发补齐的文件大小。
+				cached.ID, cached.Name = updated.ID, updated.Name
+				if old.IsDir && old.IDKind == domain.IDPath && old.ID != updated.ID {
+					rebaseChildren(src, old.ID, updated.ID, path.Join(targetDir.targetDisplayPath(), newName))
+				}
+				d.b.itemMu.Unlock()
+				return 0
 			}
-			d.b.itemMu.Lock()
-			// 仅更新位置，保留 Open 并发补齐的文件大小。
-			cached.ID, cached.Name = updated.ID, updated.Name
-			if old.IsDir && old.IDKind == domain.IDPath && old.ID != updated.ID {
-				rebaseChildren(src, old.ID, updated.ID, path.Join(targetDir.targetDisplayPath(), newName))
-			}
-			d.b.itemMu.Unlock()
-			return 0
 		}
 	}
 	item, errno := d.lookupChildItem(ctx, name)
