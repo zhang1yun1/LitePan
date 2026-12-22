@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"litepan/internal/domain"
@@ -63,6 +64,9 @@ func (e *Executor) collectMetadataFollowers() map[string][]metadataFollower {
 	}
 	bySourceDir := map[string][]metadataFollower{}
 	for _, entry := range followers {
+		if strings.TrimSpace(fmt.Sprint(entry["scope"])) == "tv_root" {
+			continue
+		}
 		depend := actionIndex[fmt.Sprint(entry["depend_on"])]
 		if depend == nil || depend.Status != "done" {
 			continue
@@ -95,6 +99,83 @@ func (e *Executor) collectMetadataFollowers() map[string][]metadataFollower {
 		})
 	}
 	return bySourceDir
+}
+
+func (e *Executor) applyTVRootMetaFollowers() error {
+	moplan.NormalizeDiagnostics(e.plan.Diagnostics)
+	followers, _ := e.plan.Diagnostics["meta_followers"].([]map[string]any)
+	if len(followers) == 0 {
+		return nil
+	}
+	actionIndex := make(map[string]*moplan.PlanAction, len(e.plan.Actions))
+	for i := range e.plan.Actions {
+		actionIndex[e.plan.Actions[i].ID] = &e.plan.Actions[i]
+	}
+	for _, entry := range followers {
+		if strings.TrimSpace(fmt.Sprint(entry["scope"])) != "tv_root" {
+			continue
+		}
+		if err := e.checkStop(); err != nil {
+			return err
+		}
+		sourceDirID := strings.TrimSpace(fmt.Sprint(entry["source_dir_id"]))
+		dependOn := strings.TrimSpace(fmt.Sprint(entry["depend_on"]))
+		depend := actionIndex[dependOn]
+		if sourceDirID == "" || dependOn == "" || depend == nil || depend.Status != "done" {
+			continue
+		}
+		targetDirID := e.resolveRef("ref:" + dependOn)
+		if targetDirID == "" {
+			targetDirID = depend.ResolvedID
+		}
+		if targetDirID == "" || targetDirID == sourceDirID {
+			continue
+		}
+		exts := metaExtSet(entry["meta_exts"])
+		for ext := range exts {
+			normalized := strings.ToLower(strings.TrimSpace(ext))
+			if normalized != ext {
+				delete(exts, ext)
+				if normalized != "" {
+					exts[normalized] = struct{}{}
+				}
+			}
+		}
+		if len(exts) == 0 {
+			continue
+		}
+		items, err := e.listDir(sourceDirID, true)
+		if err != nil {
+			e.log(fmt.Sprintf("[执行] 作品级元数据列源目录失败 %s: %v", sourceDirID, err))
+			continue
+		}
+		ids := make([]string, 0)
+		for _, item := range items {
+			if item.IsDir || !rules.IsTVShowRootMetadataName(item.Name) {
+				continue
+			}
+			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(item.Name), "."))
+			if _, ok := exts[ext]; !ok {
+				continue
+			}
+			ids = append(ids, item.ID)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		if err := e.files.MoveFiles(e.ctx, e.accountID, ids, targetDirID, sourceDirID); err != nil {
+			e.log(fmt.Sprintf("[执行] 作品级元数据批量搬运异常: %v", err))
+			for _, id := range ids {
+				if moveErr := e.files.MoveFiles(e.ctx, e.accountID, []string{id}, targetDirID, sourceDirID); moveErr != nil {
+					e.log(fmt.Sprintf("[执行] 作品级元数据移动失败 %s: %v", id, moveErr))
+				}
+			}
+		}
+		e.invalidateDirCache(sourceDirID)
+		e.invalidateDirCache(targetDirID)
+		e.log(fmt.Sprintf("[执行] 作品级元数据跟随: %s → %s（%d 项）", sourceDirID, targetDirID, len(ids)))
+	}
+	return nil
 }
 
 func matchMetadataFollowers(

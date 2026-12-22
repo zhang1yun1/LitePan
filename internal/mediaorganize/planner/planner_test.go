@@ -900,6 +900,82 @@ func TestMovePlanIncludesMetaFollowers(t *testing.T) {
 	}
 }
 
+func TestMovePlanIncludesTVRootMetaFollower(t *testing.T) {
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"root": {
+			{ID: "target", Name: "整理目标", IsDir: true},
+			{ID: "show", Name: "测试剧", IsDir: true},
+		},
+		"show": {
+			{ID: "tvshow", Name: "tvshow.nfo"},
+			{ID: "poster", Name: "poster.jpg"},
+			{ID: "season1", Name: "Season 1", IsDir: true},
+		},
+		"season1": {{ID: "ep1", Name: "测试剧.S01E01.mkv"}},
+		"target":  {},
+	}}
+	p := planner.New(
+		context.Background(), fs, 1,
+		planner.TaskConfig{
+			TargetDirectoryID:  "root",
+			TargetRootID:       "target",
+			ActionType:         "move",
+			MediaType:          "tv",
+			Recursive:          true,
+			FileExtensions:     "mkv",
+			MetadataExtensions: "nfo;jpg",
+		},
+		planner.Settings{},
+		"task-tv-root-meta", nil, nil, nil, nil,
+	)
+	plan, err := p.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	followers, _ := plan.Diagnostics["meta_followers"].([]map[string]any)
+	var tvRoot map[string]any
+	for _, entry := range followers {
+		if entry["scope"] == "tv_root" {
+			tvRoot = entry
+			break
+		}
+	}
+	if tvRoot == nil {
+		t.Fatalf("TV move 计划缺少作品根元数据 follower：%#v", followers)
+	}
+	if tvRoot["source_dir_id"] != "show" || tvRoot["group_uid"] == "" {
+		t.Fatalf("作品根 follower 的源目录或组标识不正确：%#v", tvRoot)
+	}
+	dependOn, _ := tvRoot["depend_on"].(string)
+	var workDir *moplan.PlanAction
+	for i := range plan.Actions {
+		if plan.Actions[i].ID == dependOn {
+			workDir = &plan.Actions[i]
+			break
+		}
+	}
+	if workDir == nil || workDir.Metadata["is_work_dir"] != true {
+		t.Fatalf("作品根 follower 应依赖作品目录动作：depend_on=%q action=%+v", dependOn, workDir)
+	}
+	data, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := moplan.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range parsed.Diagnostics["meta_followers"].([]map[string]any) {
+		if entry["scope"] == "tv_root" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("作品根 follower 经计划 JSON 往返后丢失")
+	}
+}
+
 func TestRenamePlanDedupesSeasonDirRename(t *testing.T) {
 	files := make([]domain.FileItem, 0, 13)
 	for i := 1; i <= 13; i++ {

@@ -371,6 +371,125 @@ func TestApplyMovesMetadataFollowers(t *testing.T) {
 	}
 }
 
+func TestApplyMovesTVRootMetadataOnly(t *testing.T) {
+	fs := &simulatedFS{dirs: map[string][]domain.FileItem{
+		"root": {},
+		"show": {
+			{ID: "tvshow", Name: "tvshow.nfo"},
+			{ID: "poster", Name: "poster.jpg"},
+			{ID: "fanart", Name: "fanart.jpg"},
+			{ID: "season-poster", Name: "season01-poster.jpg"},
+			{ID: "special-poster", Name: "season-specials-poster.png"},
+			{ID: "screenshot", Name: "screenshot.jpg"},
+			{ID: "notes", Name: "notes.nfo"},
+			{ID: "movie-nfo", Name: "movie.nfo"},
+		},
+	}}
+	plan := &moplan.Plan{
+		Actions: []moplan.PlanAction{{
+			ID:             "a1",
+			Kind:           moplan.ActionKindEnsureDir,
+			TargetParentID: "root",
+			TargetName:     "测试剧 (2025)",
+			Metadata:       map[string]any{"is_work_dir": true},
+		}},
+		Diagnostics: map[string]any{
+			"meta_followers": []map[string]any{{
+				"scope":         "tv_root",
+				"source_dir_id": "show",
+				"depend_on":     "a1",
+				"meta_exts":     []string{"nfo", "jpg", "png"},
+			}},
+		},
+	}
+	if _, err := executor.New(t.Context(), fs, plan, 1, false, nil, nil).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	targetID := plan.Actions[0].ResolvedID
+	if targetID == "" {
+		t.Fatal("作品目录未创建")
+	}
+	got := map[string]bool{}
+	for _, item := range fs.dirs[targetID] {
+		got[item.Name] = true
+	}
+	for _, name := range []string{"tvshow.nfo", "poster.jpg", "fanart.jpg", "season01-poster.jpg", "season-specials-poster.png"} {
+		if !got[name] {
+			t.Fatalf("作品根元数据 %q 未跟随到目标目录：%+v", name, got)
+		}
+	}
+	for _, name := range []string{"screenshot.jpg", "notes.nfo", "movie.nfo"} {
+		if got[name] {
+			t.Fatalf("普通文件 %q 不应因扩展名被搬走", name)
+		}
+	}
+}
+
+func TestTVRootMetadataFollowsPlannedTVMove(t *testing.T) {
+	fs := &simulatedFS{dirs: map[string][]domain.FileItem{
+		"root": {
+			{ID: "target", Name: "整理目标", IsDir: true},
+			{ID: "show", Name: "测试剧", IsDir: true},
+		},
+		"show": {
+			{ID: "tvshow", Name: "tvshow.nfo"},
+			{ID: "poster", Name: "poster.jpg"},
+			{ID: "season1", Name: "Season 1", IsDir: true},
+			{ID: "ep-root", Name: "测试剧.S02E01.mkv"},
+		},
+		"season1": {{ID: "ep1", Name: "测试剧.S01E01.mkv"}},
+		"target":  {},
+	}}
+	p := planner.New(t.Context(), fs, 1, planner.TaskConfig{
+		TargetDirectoryID: "root", TargetRootID: "target", ActionType: "move", MediaType: "tv",
+		Recursive: true, FileExtensions: "mkv", MetadataExtensions: "nfo;jpg",
+	}, planner.Settings{}, "tv-root-follow", nil, nil, nil, nil)
+	plan, err := p.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executor.New(t.Context(), fs, plan, 1, false, nil, nil).Apply(); err != nil {
+		t.Fatal(err)
+	}
+	targetID := ""
+	wholeAttempt := false
+	for _, action := range plan.Actions {
+		if action.Metadata["is_work_dir"] == true {
+			targetID = action.ResolvedID
+			wholeAttempt = action.Kind == moplan.ActionKindMoveAndRenameDir
+			break
+		}
+	}
+	if targetID == "" {
+		t.Fatalf("未找到作品目录动作：%+v", plan.Actions)
+	}
+	if !wholeAttempt {
+		t.Fatalf("该场景应让作品目录动作走整目录优化再回退：%+v", plan.Actions)
+	}
+	got := map[string]bool{}
+	for _, item := range fs.dirs[targetID] {
+		got[item.Name] = true
+	}
+	for _, name := range []string{"tvshow.nfo", "poster.jpg"} {
+		if !got[name] {
+			t.Fatalf("整理后作品根元数据 %q 未跟随：%+v", name, got)
+		}
+	}
+	seasonID := ""
+	for _, action := range plan.Actions {
+		if action.Metadata["is_season_dir"] == true && action.TargetName == "Season 01" {
+			seasonID = action.ResolvedID
+			break
+		}
+	}
+	if seasonID == "" {
+		t.Fatalf("未找到季目录动作：%+v", plan.Actions)
+	}
+	if len(fs.dirs[seasonID]) != 1 || !strings.HasSuffix(fs.dirs[seasonID][0].Name, "S01E01.mkv") {
+		t.Fatalf("剧集未进入目标季目录：%+v", fs.dirs[seasonID])
+	}
+}
+
 func TestApplyMetadataFollowersOnRenameMerge(t *testing.T) {
 	base := "千与千寻.Spirited Away.2001.1080p.BluRay.REMUX.PCM.2.0.AVC"
 	fs := &simulatedFS{dirs: map[string][]domain.FileItem{

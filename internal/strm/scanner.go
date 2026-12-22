@@ -1039,24 +1039,8 @@ func removeStaleStrmAndSameStemSidecars(root *os.Root, strmPath string, record s
 	return true, nil
 }
 
-var seasonPosterName = regexp.MustCompile(`^season(?:[0-9]+|-specials)-poster$`)
-
 func isSharedMediaSidecar(name string) bool {
-	name = strings.ToLower(name)
-	if name == "movie.nfo" || name == "tvshow.nfo" || name == "season.nfo" {
-		return true
-	}
-	ext := filepath.Ext(name)
-	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif":
-		stem := strings.TrimSuffix(name, ext)
-		switch stem {
-		case "poster", "fanart", "folder", "thumb", "backdrop", "banner", "landscape", "clearlogo", "clearart", "logo", "discart", "keyart":
-			return true
-		}
-		return seasonPosterName.MatchString(stem)
-	}
-	return false
+	return mediarules.IsSharedMediaSidecarName(name)
 }
 
 func forEachMissingRemoteChildDir(root, taskFolder string, remoteChildren map[string]map[string]struct{}, visit func(string) error) error {

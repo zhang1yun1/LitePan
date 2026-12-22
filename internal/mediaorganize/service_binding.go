@@ -272,6 +272,7 @@ func bindingReplacePlanGroup(plan *Plan, groupUID string, rebuilt *Plan) *Plan {
 		normalized.Diagnostics["meta_followers"],
 		affectedSourceIDs,
 		removedActionIDs,
+		groupUID,
 	)
 	return plan
 }
@@ -617,11 +618,14 @@ func bindingMergeGroupEntries(existingRaw, importedRaw any, groupUID string) []m
 	return out
 }
 
-func bindingMergeMetaFollowers(existingRaw, importedRaw any, removedSourceIDs, removedActionIDs map[string]struct{}) []map[string]any {
+func bindingMergeMetaFollowers(existingRaw, importedRaw any, removedSourceIDs, removedActionIDs map[string]struct{}, groupUID string) []map[string]any {
 	out := make([]map[string]any, 0)
 	for _, entry := range bindingMapSlice(existingRaw) {
 		fileID := strings.TrimSpace(fmt.Sprint(entry["file_id"]))
 		if _, removed := removedSourceIDs[fileID]; removed {
+			continue
+		}
+		if groupUID != "" && strings.TrimSpace(fmt.Sprint(entry["group_uid"])) == groupUID {
 			continue
 		}
 		dependOn := strings.TrimSpace(fmt.Sprint(entry["depend_on"]))

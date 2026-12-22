@@ -114,6 +114,9 @@ func (e *Executor) Apply() (map[string]any, error) {
 	if err := e.applyMetadataFollowers(); err != nil {
 		return nil, err
 	}
+	if err := e.applyTVRootMetaFollowers(); err != nil {
+		return nil, err
+	}
 	for _, action := range deleteActions {
 		if err := e.checkStop(); err != nil {
 			return nil, err
