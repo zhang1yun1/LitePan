@@ -23,11 +23,13 @@ type Service struct {
 	memLimit int64 // 字节软上限，<=0 不限
 	curMem   int64
 
-	hits        atomic.Int64
-	misses      atomic.Int64
-	evictions   atomic.Int64
-	expirations atomic.Int64
-	loadEpoch   atomic.Uint64
+	hits         atomic.Int64
+	misses       atomic.Int64
+	evictions    atomic.Int64
+	expirations  atomic.Int64
+	loadEpoch    atomic.Uint64
+	mutationSeq  atomic.Uint64 // 可落盘缓存内容发生变化时递增
+	persistedSeq atomic.Uint64 // 最近一次成功落盘对应的 mutationSeq
 
 	sf    singleflight.Group[any]
 	fence mutationFence
@@ -41,6 +43,7 @@ type Service struct {
 	persistEnabled  bool
 	persistInterval time.Duration
 	persistStop     chan struct{}
+	snapshotMu      sync.Mutex
 }
 
 type entry struct {
@@ -124,17 +127,25 @@ func (s *Service) setEntry(key string, val any, exp time.Time) {
 }
 
 func (s *Service) setEntryLocked(key string, val any, size int64, exp time.Time) {
+	snapshotChanged := snapshotValueSupported(val)
 	if el, ok := s.items[key]; ok {
 		en := el.Value.(*entry)
+		snapshotChanged = snapshotChanged || snapshotValueSupported(en.value)
 		s.curMem += size - en.size
 		en.value, en.size, en.expiresAt = val, size, exp
 		s.ll.MoveToFront(el)
+		if snapshotChanged {
+			s.mutationSeq.Add(1)
+		}
 		s.ensureCapacity()
 		return
 	}
 	el := s.ll.PushFront(&entry{key: key, value: val, size: size, expiresAt: exp})
 	s.items[key] = el
 	s.curMem += size
+	if snapshotChanged {
+		s.mutationSeq.Add(1)
+	}
 	s.ensureCapacity()
 }
 
@@ -261,6 +272,7 @@ func (s *Service) ClearAll() int {
 	s.items = make(map[string]*list.Element)
 	s.ll = list.New()
 	s.curMem = 0
+	s.mutationSeq.Add(1)
 	return n
 }
 
@@ -381,6 +393,9 @@ func (s *Service) evictOldest() bool {
 // removeElement 调用方需持有 mu。
 func (s *Service) removeElement(el *list.Element) {
 	en := el.Value.(*entry)
+	if snapshotValueSupported(en.value) {
+		s.mutationSeq.Add(1)
+	}
 	s.ll.Remove(el)
 	delete(s.items, en.key)
 	s.curMem -= en.size
