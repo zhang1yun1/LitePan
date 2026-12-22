@@ -12,6 +12,7 @@ import (
 )
 
 const snapshotSchemaVersion = 1
+const snapshotDiscardMarkerName = "cache_snapshot.discard"
 
 type snapshotFile struct {
 	SchemaVersion int            `json:"schema_version"`
@@ -39,6 +40,14 @@ type fileItemDTO struct {
 
 func snapshotPath(dir string) string {
 	return filepath.Join(dir, "cache_data.json")
+}
+
+func SnapshotDiscardMarkerPath(dataDir string) string {
+	return filepath.Join(dataDir, snapshotDiscardMarkerName)
+}
+
+func MarkSnapshotDiscard(dataDir string) error {
+	return os.WriteFile(SnapshotDiscardMarkerPath(dataDir), []byte("discard after full restore\n"), 0o600)
 }
 
 // SaveSnapshot 将未过期项原子写入磁盘。
@@ -102,7 +111,7 @@ func (s *Service) LoadSnapshot(dir string) (int, error) {
 		if err != nil {
 			continue
 		}
-		s.restoreEntry(it.Key, val, it.ExpiresAt)
+		s.setEntry(it.Key, val, it.ExpiresAt)
 		loaded++
 	}
 	return loaded, nil
@@ -130,24 +139,6 @@ func (s *Service) exportSnapshotItems(now time.Time) []snapshotItem {
 		})
 	}
 	return out
-}
-
-func (s *Service) restoreEntry(key string, val any, expiresAt time.Time) {
-	size := entrySize(key, val)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if el, ok := s.items[key]; ok {
-		en := el.Value.(*entry)
-		s.curMem += size - en.size
-		en.value, en.size, en.expiresAt = val, size, expiresAt
-		s.ll.MoveToFront(el)
-		s.ensureCapacity()
-		return
-	}
-	el := s.ll.PushFront(&entry{key: key, value: val, size: size, expiresAt: expiresAt})
-	s.items[key] = el
-	s.curMem += size
-	s.ensureCapacity()
 }
 
 func encodeSnapshotValue(v any) (string, json.RawMessage, error) {

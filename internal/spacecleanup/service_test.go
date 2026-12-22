@@ -33,16 +33,13 @@ func TestCleanupStrmHistoryUsesCompletedRunsFromScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
-	output := filepath.Join(root, "任务", "保留.strm")
+	dataDir, strmDir := testCleanupDirs(t)
+	output := filepath.Join(strmDir, "任务", "保留.strm")
 	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, output, "保留")
-	service, err := New(Options{DataDir: t.TempDir(), StrmDir: root, StrmTasks: st.StrmTasks, DB: db})
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: st.StrmTasks, DB: db})
 
 	begin := func() int64 {
 		t.Helper()
@@ -68,10 +65,7 @@ func TestCleanupStrmHistoryUsesCompletedRunsFromScan(t *testing.T) {
 	finish(second, "failed")
 	stillRunning := begin()
 
-	scan, err := service.Scan(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	scan := scanCleanupReport(t, service)
 	var history Item
 	for _, group := range scan.Groups {
 		for _, item := range group.Items {
@@ -159,14 +153,13 @@ func (r *strmTaskRepoStub) set(tasks ...*domain.StrmTask) {
 }
 
 func TestScanProtectsActiveStrmAndClassifiesOrphans(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	activeDir := filepath.Join(strmDir, "电影", "现有任务")
 	orphanDir := filepath.Join(strmDir, "电影", "旧任务")
 	emptyDir := filepath.Join(strmDir, "空分组")
+	junkDir := filepath.Join(strmDir, "只有杂项")
 	pendingDir := filepath.Join(strmDir, "待刮削")
-	for _, dir := range []string{activeDir, orphanDir, emptyDir, pendingDir} {
+	for _, dir := range []string{activeDir, orphanDir, emptyDir, junkDir, pendingDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -174,17 +167,12 @@ func TestScanProtectsActiveStrmAndClassifiesOrphans(t *testing.T) {
 	writeTestFile(t, filepath.Join(activeDir, "a.strm"), "active")
 	writeTestFile(t, filepath.Join(activeDir, ".DS_Store"), "junk")
 	writeTestFile(t, filepath.Join(orphanDir, "b.strm"), "orphan")
+	writeTestFile(t, filepath.Join(junkDir, ".DS_Store"), "junk")
 	writeTestFile(t, filepath.Join(pendingDir, ".litepan-scrape-pending"), "pending")
 
 	repo := &strmTaskRepoStub{tasks: []*domain.StrmTask{{ID: 1, GroupDir: "电影", OutputFolder: "现有任务"}}}
-	service, err := New(Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
+	report := scanCleanupReport(t, service)
 
 	items := reportItems(report)
 	if item, ok := findItemByPath(items, activeDir); ok {
@@ -199,15 +187,16 @@ func TestScanProtectsActiveStrmAndClassifiesOrphans(t *testing.T) {
 	if item, ok := findItemByPath(items, emptyDir); !ok || item.Risk != RiskSafe || !item.DefaultSelected {
 		t.Fatalf("空目录应默认选择：%+v", item)
 	}
+	if item, ok := findItemByPath(items, junkDir); !ok || item.Risk != RiskSafe || !item.DefaultSelected {
+		t.Fatalf("只含系统杂项的目录应归为空目录：%+v", item)
+	}
 	if item, ok := findItemByPath(items, pendingDir); !ok || item.Risk != RiskReview || item.DefaultSelected {
 		t.Fatalf("刮削待处理标记不得被当成系统垃圾或空目录：%+v", item)
 	}
 }
 
 func TestScanProtectsActiveUploadTemp(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	tempDir := filepath.Join(dataDir, "upload_tasks")
 	if err := os.MkdirAll(tempDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -217,19 +206,12 @@ func TestScanProtectsActiveUploadTemp(t *testing.T) {
 	writeTestFile(t, active, "active")
 	writeTestFile(t, orphan, "orphan")
 
-	service, err := New(Options{
+	service := newCleanupTestService(t, Options{
 		DataDir:           dataDir,
 		StrmDir:           strmDir,
-		StrmTasks:         &strmTaskRepoStub{},
 		UploadActivePaths: func() []string { return []string{active} },
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	report := scanCleanupReport(t, service)
 	items := reportItems(report)
 	if _, ok := findItemByPath(items, active); ok {
 		t.Fatal("正在使用的上传临时文件不应出现在扫描结果中")
@@ -240,28 +222,20 @@ func TestScanProtectsActiveUploadTemp(t *testing.T) {
 }
 
 func TestCleanupRemovesSelectedSafeTempOnly(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	tempDir := filepath.Join(dataDir, "upload_tasks")
 	selectedPath := filepath.Join(tempDir, "selected.tmp")
 	untouchedPath := filepath.Join(tempDir, "untouched.tmp")
 	writeTestFile(t, selectedPath, "selected")
 	writeTestFile(t, untouchedPath, "untouched")
 
-	service, err := New(Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: &strmTaskRepoStub{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir})
+	report := scanCleanupReport(t, service)
 	item, ok := findItemByPath(reportItems(report), selectedPath)
 	if !ok {
 		t.Fatal("预期扫描到无引用的上传临时文件")
 	}
-	result, err := service.Cleanup(context.Background(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
+	result, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,23 +251,15 @@ func TestCleanupRemovesSelectedSafeTempOnly(t *testing.T) {
 }
 
 func TestLogsKeepTodayAndCleanEarlierDays(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	logDir := filepath.Join(dataDir, "log")
 	today := time.Now().Local().Format("2006-01-02") + ".log"
 	yesterday := time.Now().Local().AddDate(0, 0, -1).Format("2006-01-02") + ".log"
 	writeTestFile(t, filepath.Join(logDir, today), "today")
 	writeTestFile(t, filepath.Join(logDir, yesterday), "yesterday")
 
-	service, err := New(Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: &strmTaskRepoStub{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir})
+	report := scanCleanupReport(t, service)
 	items := reportItems(report)
 	if _, ok := findItemByPath(items, filepath.Join(logDir, today)); ok {
 		t.Fatal("今天的日志不应出现在清理结果中")
@@ -302,7 +268,7 @@ func TestLogsKeepTodayAndCleanEarlierDays(t *testing.T) {
 	if !ok || oldItem.Name != "历史日志" || !oldItem.DefaultSelected {
 		t.Fatalf("今天之前的日志应默认可清理：%+v", oldItem)
 	}
-	result, err := service.Cleanup(context.Background(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{oldItem.ID}})
+	result, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{oldItem.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,9 +281,7 @@ func TestLogsKeepTodayAndCleanEarlierDays(t *testing.T) {
 }
 
 func TestCleanupRechecksStrmTaskBeforeDeleting(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	target := filepath.Join(strmDir, "刚创建的任务")
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		t.Fatal(err)
@@ -325,21 +289,15 @@ func TestCleanupRechecksStrmTaskBeforeDeleting(t *testing.T) {
 	writeTestFile(t, filepath.Join(target, "a.strm"), "content")
 
 	repo := &strmTaskRepoStub{}
-	service, err := New(Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
+	report := scanCleanupReport(t, service)
 	item, ok := findItemByPath(reportItems(report), target)
 	if !ok {
 		t.Fatal("预期扫描到未关联 STRM 目录")
 	}
 
 	repo.set(&domain.StrmTask{ID: 2, OutputFolder: "刚创建的任务"})
-	cleaned, err := service.Cleanup(context.Background(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
+	cleaned, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,25 +310,48 @@ func TestCleanupRechecksStrmTaskBeforeDeleting(t *testing.T) {
 }
 
 func TestScanPlansAreBounded(t *testing.T) {
-	root := t.TempDir()
-	service, err := New(Options{
-		DataDir:   filepath.Join(root, "data"),
-		StrmDir:   filepath.Join(root, "strm"),
-		StrmTasks: &strmTaskRepoStub{},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{})
 	for index := 0; index < maxScanPlans+3; index++ {
-		if _, err := service.Scan(context.Background()); err != nil {
-			t.Fatal(err)
-		}
+		scanCleanupReport(t, service)
 	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if len(service.scans) != maxScanPlans {
 		t.Fatalf("扫描计划应限制为 %d 份，实际为 %d", maxScanPlans, len(service.scans))
 	}
+}
+
+func testCleanupDirs(t *testing.T) (string, string) {
+	t.Helper()
+	root := t.TempDir()
+	return filepath.Join(root, "data"), filepath.Join(root, "strm")
+}
+
+func newCleanupTestService(t *testing.T, opts Options) *Service {
+	t.Helper()
+	if opts.DataDir == "" {
+		opts.DataDir = t.TempDir()
+	}
+	if opts.StrmDir == "" {
+		opts.StrmDir = t.TempDir()
+	}
+	if opts.StrmTasks == nil {
+		opts.StrmTasks = &strmTaskRepoStub{}
+	}
+	service, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service
+}
+
+func scanCleanupReport(t *testing.T, service *Service) Report {
+	t.Helper()
+	report, err := service.Scan(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
 }
 
 func reportItems(report Report) []Item {
@@ -402,9 +383,7 @@ func writeTestFile(t *testing.T, path, content string) {
 }
 
 func TestScanAndCleanCoverExtractTemps(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	coverDir := filepath.Join(dataDir, "coverextract")
 	toolsDir := filepath.Join(dataDir, "tools")
 	for _, dir := range []string{coverDir, toolsDir} {
@@ -412,7 +391,6 @@ func TestScanAndCleanCoverExtractTemps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// 正式二进制与正在使用的文件
 	writeTestFile(t, filepath.Join(toolsDir, "ffmpeg"), "binary")
 	writeTestFile(t, filepath.Join(coverDir, "cover-fresh.jpg"), "fresh")
 	ignoredFiles := []string{
@@ -423,7 +401,6 @@ func TestScanAndCleanCoverExtractTemps(t *testing.T) {
 	for _, path := range ignoredFiles {
 		writeTestFile(t, path, "keep")
 	}
-	// 过期残留
 	staleJpg := filepath.Join(coverDir, "cover-stale.jpg")
 	staleGz := filepath.Join(toolsDir, "ffmpeg-abc.gz")
 	staleTmp := filepath.Join(toolsDir, "ffmpeg-abc.tmp")
@@ -438,14 +415,8 @@ func TestScanAndCleanCoverExtractTemps(t *testing.T) {
 	}
 
 	repo := &strmTaskRepoStub{}
-	service, err := New(Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
+	report := scanCleanupReport(t, service)
 	items := reportItems(report)
 
 	if _, ok := findItemByPath(items, filepath.Join(toolsDir, "ffmpeg")); ok {
@@ -469,13 +440,12 @@ func TestScanAndCleanCoverExtractTemps(t *testing.T) {
 		}
 	}
 
-	// 只选中三个过期残留执行清理
 	var ids []string
 	for _, p := range []string{staleJpg, staleGz, staleTmp} {
 		item, _ := findItemByPath(items, p)
 		ids = append(ids, item.ID)
 	}
-	exec, err := service.Cleanup(context.Background(), CleanupRequest{ScanID: report.ScanID, ItemIDs: ids})
+	exec, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: ids})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,8 +471,7 @@ func TestScanAndCleanCoverExtractTemps(t *testing.T) {
 }
 
 func TestCleanupCoverExtractTempRevalidatesExactFilename(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
+	dataDir, strmDir := testCleanupDirs(t)
 	toolsDir := filepath.Join(dataDir, "tools")
 	path := filepath.Join(toolsDir, "ffmpeg-backup.bin")
 	writeTestFile(t, path, "keep")
@@ -510,11 +479,8 @@ func TestCleanupCoverExtractTempRevalidatesExactFilename(t *testing.T) {
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
-	service, err := New(Options{DataDir: dataDir, StrmDir: filepath.Join(root, "strm"), StrmTasks: &strmTaskRepoStub{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = service.cleanupCoverExtractTemp(planItem{
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir})
+	_, err := service.cleanupCoverExtractTemp(planItem{
 		Item:       Item{ID: "invalid", Name: "封面提取残留文件"},
 		TargetPath: path,
 		RootPath:   toolsDir,
@@ -527,16 +493,12 @@ func TestCleanupCoverExtractTempRevalidatesExactFilename(t *testing.T) {
 	}
 }
 
-// TestScanCleanCoverExtractSession 验证视频海报生成内存会话可被列出与清理：
-// 有内容时列为"会重建"且默认不勾选；清理释放内存统计；空会话不列出。
 func TestScanCleanCoverExtractSession(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "data")
-	strmDir := filepath.Join(root, "strm")
+	dataDir, strmDir := testCleanupDirs(t)
 	repo := &strmTaskRepoStub{}
 	stats := func() (int, int, int64) { return 2, 5, 42 << 20 }
 	cleared := 0
-	service, err := New(Options{
+	service := newCleanupTestService(t, Options{
 		DataDir:           dataDir,
 		StrmDir:           strmDir,
 		StrmTasks:         repo,
@@ -546,13 +508,7 @@ func TestScanCleanCoverExtractSession(t *testing.T) {
 			return stats()
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := service.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	report := scanCleanupReport(t, service)
 	item, ok := findItemByName(reportItems(report), "视频海报生成内存会话")
 	if !ok {
 		t.Fatal("有会话内容时应列出视频海报生成内存会话")
@@ -563,7 +519,7 @@ func TestScanCleanCoverExtractSession(t *testing.T) {
 	if item.MemoryBytes != 42<<20 {
 		t.Fatalf("内存字节统计不符：%d", item.MemoryBytes)
 	}
-	exec, err := service.Cleanup(context.Background(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
+	exec, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,21 +530,14 @@ func TestScanCleanCoverExtractSession(t *testing.T) {
 		t.Fatalf("应调用一次清理，实际 %d", cleared)
 	}
 
-	// 空会话不再列出
-	service2, err := New(Options{
+	service2 := newCleanupTestService(t, Options{
 		DataDir:           dataDir,
 		StrmDir:           strmDir,
 		StrmTasks:         repo,
 		CoverExtractStats: func() (int, int, int64) { return 0, 0, 0 },
 		ClearCoverExtract: func() (int, int, int64) { return 0, 0, 0 },
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	empty, err := service2.Scan(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	empty := scanCleanupReport(t, service2)
 	if _, ok := findItemByName(reportItems(empty), "视频海报生成内存会话"); ok {
 		t.Fatal("空会话不应列出")
 	}

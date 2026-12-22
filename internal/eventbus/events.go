@@ -28,6 +28,8 @@ type FileMutated struct {
 	ModTime     time.Time
 	FileIDs     []string
 	OldParentID string
+	// CacheHandled 表示发布者已同步处理过缓存失效，cache cleaner 收到后跳过重复处理。
+	CacheHandled bool
 }
 
 // OfflineDownloadCompleted 离线下载任务首次进入成功状态。

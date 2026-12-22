@@ -195,12 +195,24 @@ func (s *Service) cleanupStrmPath(ctx context.Context, item planItem) (CleanupIt
 	if err != nil {
 		return result, err
 	}
-	if item.Kind == kindStrmEmpty && stats.files > 0 && !treeContainsOnlySystemJunk(target) {
+	if item.Kind == kindStrmEmpty && stats.files > 0 && stats.files != stats.junk {
 		result.Status, result.Message = "skipped", "目录在扫描后新增了有效文件"
 		return result, nil
 	}
-	if err := os.RemoveAll(target); err != nil {
-		return result, err
+	if stats.files != item.FileCount || stats.dirs != item.DirCount || stats.bytes != item.SizeBytes || stats.fingerprint != item.fingerprint {
+		result.Status, result.Message = "skipped", "内容在扫描后发生变化，请重新扫描"
+		return result, nil
+	}
+	if info.IsDir() {
+		if item.Kind == kindStrmOrphan && stats.files == stats.junk {
+			result.Status, result.Message = "skipped", "目录类型在扫描后发生变化，请重新扫描"
+			return result, nil
+		}
+		if err := os.RemoveAll(target); err != nil {
+			return result, err
+		}
+	} else {
+		return removeRegularFile(result, target)
 	}
 	result.Status = "cleaned"
 	result.FreedBytes = stats.bytes
@@ -377,10 +389,7 @@ func (s *Service) cleanupMetadataCache(item planItem) (CleanupItemResult, error)
 		return result, nil
 	}
 	stats := s.opts.Cache.Stats()
-	var diskBefore int64
-	if info, err := os.Stat(item.Path); err == nil {
-		diskBefore = info.Size()
-	}
+	diskBefore := pathSize(item.Path)
 	count := s.opts.Cache.ClearAll()
 	if s.opts.AfterMetadataClear != nil {
 		s.opts.AfterMetadataClear()
@@ -388,10 +397,7 @@ func (s *Service) cleanupMetadataCache(item planItem) (CleanupItemResult, error)
 	result.Status = "cleaned"
 	result.MemoryBytes = stats.Bytes
 	result.Files = int64(count)
-	var diskAfter int64
-	if info, err := os.Stat(item.Path); err == nil {
-		diskAfter = info.Size()
-	}
+	diskAfter := pathSize(item.Path)
 	if diskBefore > diskAfter {
 		result.FreedBytes = diskBefore - diskAfter
 	}
@@ -448,17 +454,11 @@ func (s *Service) cleanupDatabase(ctx context.Context, item planItem) (CleanupIt
 		result.Status, result.Message = "skipped", "数据库已经无需整理"
 		return result, nil
 	}
-	var before int64
-	if info, statErr := os.Stat(s.opts.DBPath); statErr == nil {
-		before = info.Size()
-	}
+	before := pathSize(s.opts.DBPath)
 	if err := s.opts.DB.Vacuum(ctx); err != nil {
 		return result, err
 	}
-	var after int64
-	if info, statErr := os.Stat(s.opts.DBPath); statErr == nil {
-		after = info.Size()
-	}
+	after := pathSize(s.opts.DBPath)
 	result.Status = "cleaned"
 	if before > after {
 		result.FreedBytes = before - after

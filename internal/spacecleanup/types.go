@@ -142,6 +142,7 @@ type Options struct {
 }
 
 type planItem struct {
+	fingerprint string
 	Item
 	Kind       string
 	TargetPath string

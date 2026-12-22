@@ -293,19 +293,17 @@ func (s *Service) LatestReport() (Report, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// 报告不自动过期，返回最近一次扫描，直到重新扫描覆盖或程序重启。
 	var bestID string
-	var bestCreated time.Time
-	var bestPlan scanPlan
+	var best scanPlan
 	for id, plan := range s.scans {
-		if bestID == "" || plan.createdAt.After(bestCreated) {
-			bestID, bestCreated, bestPlan = id, plan.createdAt, plan
+		if bestID == "" || plan.createdAt.After(best.createdAt) {
+			bestID, best = id, plan
 		}
 	}
 	if bestID == "" {
 		return Report{}, false
 	}
-	return buildReport(bestID, bestPlan), true
+	return buildReport(bestID, best), true
 }
 
 func (s *Service) trimScansLocked() {

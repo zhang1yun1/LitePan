@@ -37,8 +37,8 @@ func (s *Service) scanStrm(ctx context.Context, activePaths []string) ([]planIte
 					continue
 				}
 				if !pathCoveredByActive(path, activePaths) {
-					if info, statErr := entry.Info(); statErr == nil {
-						out = append(out, orphanStrmFileItem(path, info.Size()))
+					if stats, statErr := inspectTree(path); statErr == nil {
+						out = append(out, orphanStrmFileItem(path, stats))
 					}
 				}
 				continue
@@ -70,7 +70,7 @@ func (s *Service) scanStrm(ctx context.Context, activePaths []string) ([]planIte
 				return inspectErr
 			}
 			kind, name, reason, risk, selected := kindStrmOrphan, "未关联 STRM 目录", "目录不属于任何现有 STRM 任务，请确认不是特意保留的内容", RiskReview, false
-			if stats.files == 0 || treeContainsOnlySystemJunk(path) {
+			if stats.files == 0 || stats.files == stats.junk {
 				kind, name, reason, risk, selected = kindStrmEmpty, "STRM 空目录", "目录没有有效文件，或仅包含操作系统自动生成的杂项文件", RiskSafe, true
 			}
 			out = append(out, planItem{
@@ -86,9 +86,10 @@ func (s *Service) scanStrm(ctx context.Context, activePaths []string) ([]planIte
 					DefaultSelected: selected,
 					Risk:            risk,
 				},
-				Kind:       kind,
-				TargetPath: path,
-				RootPath:   root,
+				fingerprint: stats.fingerprint,
+				Kind:        kind,
+				TargetPath:  path,
+				RootPath:    root,
 			})
 		}
 		return nil
@@ -139,15 +140,16 @@ func systemFileItem(path string, size int64) planItem {
 	}
 }
 
-func orphanStrmFileItem(path string, size int64) planItem {
+func orphanStrmFileItem(path string, stats treeStats) planItem {
 	return planItem{
+		fingerprint: stats.fingerprint,
 		Item: Item{
 			ID:              itemID(kindStrmOrphan, path),
 			Category:        CategoryStrm,
 			Name:            "未关联 STRM 文件",
 			Path:            path,
 			Reason:          "文件位于 STRM 根或分组目录中，但不属于任何现有任务",
-			SizeBytes:       size,
+			SizeBytes:       stats.bytes,
 			FileCount:       1,
 			DefaultSelected: false,
 			Risk:            RiskReview,
@@ -185,22 +187,7 @@ func pathCoveredByActive(path string, active []string) bool {
 	return false
 }
 
-func treeContainsOnlySystemJunk(root string) bool {
-	onlyJunk := true
-	_ = filepath.WalkDir(root, func(_ string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return nil
-		}
-		if entry.Type()&os.ModeSymlink != 0 || !isSystemJunk(entry.Name()) {
-			onlyJunk = false
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return onlyJunk
-}
-
-// scanCoverExtractTemps 扫描封面提取崩溃残留：data/coverextract 的 cover-*.jpg 与 data/tools 的 ffmpeg-*.gz / ffmpeg-*.tmp（超过 1 小时即视为异常中断残留）。
+// scanCoverExtractTemps 扫描封面提取超过 1 小时的中断残留。
 func (s *Service) scanCoverExtractTemps() []planItem {
 	var out []planItem
 	out = append(out, s.scanDirStaleFiles(filepath.Join(s.opts.DataDir, "coverextract"), isCoverExtractImageTemp, "封面提取残留文件")...)
@@ -231,7 +218,7 @@ func (s *Service) validCoverExtractTemp(root, name string) bool {
 	}
 }
 
-// scanDirStaleFiles 扫描 root 下匹配指定规则、修改时间超过 1 小时的普通文件（不跟随符号链接）。
+// scanDirStaleFiles 列出 root 下匹配规则的旧普通文件，不跟随符号链接。
 func (s *Service) scanDirStaleFiles(root string, match func(string) bool, name string) []planItem {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -366,7 +353,7 @@ func (s *Service) scanOfflineTemps(ctx context.Context) []planItem {
 	return out
 }
 
-// scanCoverExtractSession 列出视频海报生成的内存会话占用；清空需重新取帧，标为"会重建"且默认不勾选。
+// scanCoverExtractSession 列出可清理的视频海报生成内存会话。
 func (s *Service) scanCoverExtractSession() []planItem {
 	if s.opts.CoverExtractStats == nil {
 		return nil
@@ -381,7 +368,6 @@ func (s *Service) scanCoverExtractSession() []planItem {
 		Name:            "视频海报生成内存会话",
 		Path:            "(内存)",
 		Reason:          fmt.Sprintf("清空待处理列表（%d 个视频）与候选帧（%d 张），释放内存；清空后需重新取帧", files, frames),
-		SizeBytes:       0,
 		MemoryBytes:     bytes,
 		FileCount:       int64(files),
 		DefaultSelected: false,
@@ -467,10 +453,6 @@ func (s *Service) scanCache(ctx context.Context) []planItem {
 		}
 		if stats.Items > 0 {
 			snapshot := filepath.Join(s.opts.DataDir, "cache", "cache_data.json")
-			var diskBytes int64
-			if info, err := os.Stat(snapshot); err == nil {
-				diskBytes = info.Size()
-			}
 			out = append(out, planItem{
 				Item: Item{
 					ID:              itemID(kindMetadata, "metadata-cache"),
@@ -478,7 +460,7 @@ func (s *Service) scanCache(ctx context.Context) []planItem {
 					Name:            "全部元数据缓存",
 					Path:            snapshot,
 					Reason:          "清理后目录、详情和播放信息会在首次访问时重新请求网盘",
-					SizeBytes:       diskBytes,
+					SizeBytes:       pathSize(snapshot),
 					MemoryBytes:     stats.Bytes,
 					FileCount:       int64(stats.Items),
 					DefaultSelected: false,
