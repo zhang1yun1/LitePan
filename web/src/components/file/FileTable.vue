@@ -18,6 +18,7 @@ const props = defineProps<{
   view: "list" | "grid";
   loading: boolean;
   isAdmin: boolean;
+  isMobile: boolean;
   selectedIds: string[];
   sortKey: SortKey;
   sortOrder: SortOrder;
@@ -47,6 +48,7 @@ const props = defineProps<{
   canDropOnFolder?: (file: FileItem) => boolean;
 }>();
 
+const visibleColumnCount = computed(() => 2 + Number(props.isAdmin) + Number(!props.isMobile));
 const INITIAL_LIST_RENDER_COUNT = 200;
 const LIST_RENDER_CHUNK_SIZE = 150;
 
@@ -100,7 +102,6 @@ const {
   createFolderPendingName,
   contextMenu,
   contextMenuItems,
-  emptyColSpan,
   emptyStateText,
   showEmptyRow,
   isInlineRenaming,
@@ -732,7 +733,7 @@ function handleHeaderMenuKeydown(event: KeyboardEvent) {
         </tr>
 
         <tr v-if="showEmptyRow">
-          <td :colspan="emptyColSpan" class="state state--empty-cell">{{ emptyStateText }}</td>
+          <td :colspan="visibleColumnCount" class="state state--empty-cell">{{ emptyStateText }}</td>
         </tr>
 
         <tr
@@ -817,7 +818,7 @@ function handleHeaderMenuKeydown(event: KeyboardEvent) {
           aria-hidden="true"
           class="file-list__load-more-row"
         >
-          <td :colspan="emptyColSpan" class="file-list__load-more-sentinel" />
+          <td :colspan="visibleColumnCount" class="file-list__load-more-sentinel" />
         </tr>
       </tbody>
     </table>

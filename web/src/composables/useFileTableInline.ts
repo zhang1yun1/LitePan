@@ -63,8 +63,6 @@ export function useFileTableInline(options: {
     file: null as FileItem | null,
   });
 
-  const emptyColSpan = computed(() => (options.isAdmin.value ? 4 : 3));
-
   const emptyStateText = computed(() => {
     if (inlineCreatingFolder.value) return "";
     if (options.loading.value) return "加载中…";
@@ -341,7 +339,6 @@ export function useFileTableInline(options: {
     createFolderComposing,
     contextMenu,
     contextMenuItems,
-    emptyColSpan,
     emptyStateText,
     showEmptyRow,
     createFolderPendingName,

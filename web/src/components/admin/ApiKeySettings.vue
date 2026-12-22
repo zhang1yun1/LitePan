@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watchEffect } from "vue";
-import { getApiErrorMessage } from "@/api/client";
+import { ApiError, getApiErrorMessage } from "@/api/client";
 import {
   createApiKey,
   deleteApiKey,
@@ -16,6 +16,7 @@ import AppBadge from "@/components/base/AppBadge.vue";
 import AppModal from "@/components/base/AppModal.vue";
 import ApiKeyTypeSeal from "./ApiKeyTypeSeal.vue";
 import SplitDialogFrame from "./SplitDialogFrame.vue";
+import { showStrmRewriteWarning } from "./strmRewriteWarning";
 import AppSelect from "@/components/base/AppSelect.vue";
 import AppStateBlock from "@/components/base/AppStateBlock.vue";
 import FormField from "@/components/base/FormField.vue";
@@ -44,6 +45,7 @@ const emit = defineEmits<{
 const { showConfirm } = useConfirm();
 
 const loading = ref(false);
+const rotating = ref(false);
 const saving = ref(false);
 const dialogOpen = ref(false);
 const createdDialogOpen = ref(false);
@@ -292,6 +294,7 @@ async function handleDelete(key: ApiKeyRecord) {
 }
 
 async function handleRotateStrm() {
+  if (rotating.value) return;
   try {
     const result = await showConfirm({
       title: "更换 STRM 媒体访问 Key",
@@ -303,18 +306,26 @@ async function handleRotateStrm() {
       checkboxDefault: true,
     });
     const apply = result.checked !== false;
+    rotating.value = true;
     const data = await rotateStrmKey(apply);
     Object.assign(strmKey, data.strm_key);
     const rep = data.replace_result;
-    if (rep) {
+    if (rep?.failed) {
+      await showStrmRewriteWarning(rep, "STRM Key 已更换，旧 Key 已失效", "请检查目录权限和磁盘空间，再用「更新」或「全量」模式运行受影响的 STRM 任务，重新生成旧链接。");
+    } else if (rep) {
       toast.success(`STRM Key 已更换，已更新 ${rep.updated}/${rep.matched} 个匹配文件`);
     } else {
-      toast.success("STRM Key 已更换");
+      toast.success("STRM Key 已更换，已有文件未改写，旧 Key 已失效");
     }
   } catch (e) {
     if (e instanceof Error && e.message === "Modal closed") return;
-    const msg = getApiErrorMessage(e, "");
-    if (msg) toast.error(msg);
+    if (e instanceof ApiError && e.status === 0) {
+      toast.error("未收到更换结果，请先刷新页面核对当前 STRM Key");
+    } else {
+      toast.error(getApiErrorMessage(e, "更换 STRM Key 失败"));
+    }
+  } finally {
+    rotating.value = false;
   }
 }
 
@@ -372,13 +383,13 @@ defineExpose({ openCreate });
                   <AdminTableActionBtn
                     icon="rotate"
                     title="更换 Key"
-                    :disabled="loading"
+                    :disabled="loading || rotating"
                     @click="handleRotateStrm"
                   />
                 </div>
                 <template #menu>
                   <button type="button" class="admin-row-actions__item" @click="copyText(strmKey.key)">复制</button>
-                  <button type="button" class="admin-row-actions__item" :disabled="loading" @click="handleRotateStrm">更换 Key</button>
+                  <button type="button" class="admin-row-actions__item" :disabled="loading || rotating" @click="handleRotateStrm">更换 Key</button>
                 </template>
               </AdminRowActions>
             </td>

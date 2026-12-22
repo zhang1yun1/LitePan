@@ -376,7 +376,7 @@ const fileActions = useFileActions({
   renameFileLocally: (fileId, newName) => store.renameFileLocally(fileId, newName),
   addFolderLocally: (folder) => store.addFolderLocally(folder),
   reloadFiles: async (opts) => {
-    await store.loadFiles({ ...opts, silent: true });
+    return store.loadFiles({ ...opts, silent: true });
   },
 });
 
@@ -1461,6 +1461,7 @@ homeFooterStatus.onOpenTaskPanel(openTaskPanel);
 
         <div class="browser__main">
           <FileTable
+            :is-mobile="isMobile"
             :key="browserRenderKey"
             :files="files"
             :view="view"

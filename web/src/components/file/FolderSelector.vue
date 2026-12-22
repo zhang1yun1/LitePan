@@ -7,6 +7,10 @@ import { FileNameError, validateFileName } from "@/utils/fileName";
 import type { BrowserFavoriteItem, FileItem } from "@/api/types";
 import type { Crumb } from "@/stores/browser";
 import type { SortKey, SortOrder } from "@/types/file-browser";
+import {
+  indexSelections, normalizedSelectionPath, toggleFolderSelection,
+  type FolderSelection, type SelectState,
+} from "@/utils/folderSelection";
 import { naturalSort } from "@/utils/naturalSort";
 import { formatTime } from "@/utils/format";
 import BreadcrumbNav from "./BreadcrumbNav.vue";
@@ -16,12 +20,7 @@ import "@/styles/file-list.css";
 
 type FolderSortKey = Extract<SortKey, "name" | "modified">;
 type FolderLoader = (parentId: string, opts?: { forceRefresh?: boolean }) => Promise<FileItem[]>;
-export type FolderSelection = {
-  id: string;
-  name: string;
-  path?: string;
-  ancestorIds?: string[];
-};
+export type { FolderSelection } from "@/utils/folderSelection";
 
 const ROOT: Crumb = { id: "", name: "根目录" };
 
@@ -97,6 +96,8 @@ const emit = defineEmits<{
 const loading = ref(false);
 const error = ref("");
 const dirs = ref<FileItem[]>([]);
+let loadSeq = 0;
+let navigationSeq = 0;
 const breadcrumb = ref<Crumb[]>([ROOT]);
 const filterKeyword = ref("");
 const sortKey = ref<FolderSortKey>("name");
@@ -127,12 +128,9 @@ const currentParentId = computed(() => breadcrumb.value[breadcrumb.value.length 
 // 所以把段数组一并传出，交给后端按段处理。
 const currentDirNames = computed(() => breadcrumb.value.slice(1).map((c) => c.name));
 const currentPath = computed(() => {
-  if (props.rootAnchor) {
-    const base = props.rootAnchor.path.replace(/\/+$/, "") || "/";
-    if (!currentDirNames.value.length) return base;
-    return `${base}/${currentDirNames.value.join("/")}`;
-  }
-  return currentDirNames.value.length ? `/${currentDirNames.value.join("/")}` : "/";
+  const base = props.rootAnchor?.path.replace(/\/+$/, "") ?? "";
+  if (!currentDirNames.value.length) return base || "/";
+  return `${base}/${currentDirNames.value.join("/")}`;
 });
 
 function anchorLabel(anchor: { path: string; label?: string }) {
@@ -145,8 +143,14 @@ const controlled = computed(() => props.selectedItems !== undefined);
 const activeSelections = computed(() =>
   controlled.value ? (props.selectedItems ?? []) : Object.values(selectedMap.value),
 );
-const favoriteItems = computed(() => props.favorites ?? []);
-const showFavoriteEntry = computed(() => props.favorites !== undefined);
+const favoriteItems = computed(() => {
+  if (props.rootAnchor) return [];
+  const excluded = new Set(props.excludedFolderIds.map(String));
+  return (props.favorites ?? []).filter(
+    (item) => !item.crumbs.some((crumb) => excluded.has(String(crumb.id))),
+  );
+});
+const showFavoriteEntry = computed(() => props.favorites !== undefined && !props.rootAnchor);
 const favoriteTriggerDisabled = computed(() =>
   loading.value || props.favoritesLoading || favoriteItems.value.length === 0,
 );
@@ -177,8 +181,6 @@ const primaryActionText = computed(() => {
 const tableClass = computed(() => ({
   "folder-selector__table--multi": props.multiSelect,
 }));
-
-type SelectState = "none" | "checked" | "partial" | "covered";
 
 function clearSelection() {
   if (controlled.value) return;
@@ -228,10 +230,6 @@ function normalizeSelectPath(id: string) {
   return String(id || "").replace(/^\/+|\/+$/g, "");
 }
 
-function normalizedSelectionPath(path?: string) {
-  return `/${String(path || "").split("/").filter(Boolean).join("/")}`;
-}
-
 const currentAncestorIds = computed(() =>
   breadcrumb.value.map((item) => String(item.id || "")).filter(Boolean),
 );
@@ -246,27 +244,10 @@ function selectionForDir(dir: FileItem): FolderSelection {
   };
 }
 
-function isAncestorSelection(ancestor: FolderSelection, child: FolderSelection) {
-  if (child.ancestorIds?.some((id) => String(id) === String(ancestor.id))) return true;
-  const ancestorPath = normalizedSelectionPath(ancestor.path);
-  const childPath = normalizedSelectionPath(child.path);
-  return ancestorPath !== "/"
-    && childPath !== "/"
-    && ancestorPath !== childPath
-    && childPath.startsWith(`${ancestorPath}/`);
-}
-
-function calculateSelectionState(dir: FileItem): SelectState {
-  const item = selectionForDir(dir);
-  const items = activeSelections.value;
-  if (items.some((selected) => String(selected.id) === item.id)) return "checked";
-  if (items.some((selected) => isAncestorSelection(selected, item))) return "covered";
-  if (items.some((selected) => isAncestorSelection(item, selected))) return "partial";
-  return "none";
-}
+const selectedState = computed(() => indexSelections(activeSelections.value));
 
 function selectionState(dir: FileItem): SelectState {
-  return selectionStates.value.get(String(dir.id)) ?? calculateSelectionState(dir);
+  return selectionStates.value.get(String(dir.id)) ?? "none";
 }
 
 function isSelected(dir: FileItem) {
@@ -282,27 +263,12 @@ function isDisplayChecked(dir: FileItem) {
   return props.inverseSelectionDisplay ? selectionState(dir) === "none" : isSelected(dir);
 }
 
-function isDisplayPartial(dir: FileItem) {
-  return isPartialSelected(dir);
-}
-
 function toggleDisplaySelect(dir: FileItem) {
-  if (!props.inverseSelectionDisplay) {
-    toggleSelect(dir, !isSelected(dir));
-    return;
-  }
-  const item = selectionForDir(dir);
   const state = selectionState(dir);
   if (state === "covered") return;
-  if (state === "none") {
-    commitSelections(withHierarchyExclusive(activeSelections.value, item, true));
-    return;
-  }
-  const next = activeSelections.value.filter((selected) => {
-    if (String(selected.id) === item.id) return false;
-    return !isAncestorSelection(item, selected);
-  });
-  commitSelections(next);
+  commitSelections(toggleFolderSelection(
+    activeSelections.value, [selectionForDir(dir)], state, props.inverseSelectionDisplay,
+  ));
 }
 
 function selectionKey(item: FolderSelection) {
@@ -319,29 +285,6 @@ function commitSelections(next: FolderSelection[]) {
   const map: Record<string, FolderSelection> = {};
   for (const item of next) map[selectionKey(item)] = item;
   selectedMap.value = map;
-}
-
-function withHierarchyExclusive(current: FolderSelection[], item: FolderSelection, selected: boolean) {
-  const next = current.filter((entry) => {
-    if (String(entry.id) === String(item.id)) return false;
-    if (isAncestorSelection(entry, item) || isAncestorSelection(item, entry)) return false;
-    return true;
-  });
-  if (selected) next.push(item);
-  return next;
-}
-
-function toggleSelect(dir: FileItem, checked?: boolean) {
-  if (!props.multiSelect) return;
-  const state = selectionState(dir);
-  if (state === "covered") return;
-  const item = selectionForDir(dir);
-  if (state === "partial") {
-    commitSelections(withHierarchyExclusive(activeSelections.value, item, true));
-    return;
-  }
-  const selected = checked ?? state !== "checked";
-  commitSelections(withHierarchyExclusive(activeSelections.value, item, selected));
 }
 
 async function listDirs(parentId: string, opts?: { forceRefresh?: boolean }): Promise<FileItem[]> {
@@ -385,8 +328,14 @@ async function resolveInitialBreadcrumb(): Promise<Crumb[]> {
 }
 
 async function resetAndLoad() {
+  const requestSeq = ++navigationSeq;
+  loadSeq += 1;
   closeFavoriteMenu();
-  breadcrumb.value = await resolveInitialBreadcrumb();
+  loading.value = true;
+  error.value = "";
+  const crumbs = await resolveInitialBreadcrumb();
+  if (requestSeq !== navigationSeq) return;
+  breadcrumb.value = crumbs;
   filterKeyword.value = "";
   resetCreateState();
   clearSelection();
@@ -417,9 +366,11 @@ const sortedDirs = computed(() => {
   });
 });
 
-const selectionStates = computed(() => new Map(
-  sortedDirs.value.map((dir) => [String(dir.id), calculateSelectionState(dir)]),
-));
+const visibleSelections = computed(() => sortedDirs.value.map(selectionForDir));
+const selectionStates = computed(() => {
+  const state = selectedState.value;
+  return new Map(visibleSelections.value.map((item) => [item.id, state(item)]));
+});
 
 const headerSelectState = computed<SelectState>(() => {
   if (!sortedDirs.value.length) return "none";
@@ -437,44 +388,12 @@ const headerSelectState = computed<SelectState>(() => {
 
 function toggleSelectAllVisible() {
   if (!props.multiSelect || !sortedDirs.value.length) return;
-  if (props.inverseSelectionDisplay) {
-    if (headerSelectState.value === "none") {
-      let next = activeSelections.value;
-      for (const dir of sortedDirs.value) {
-        next = withHierarchyExclusive(next, selectionForDir(dir), true);
-      }
-      commitSelections(next);
-      return;
-    }
-    let next = activeSelections.value;
-    for (const dir of sortedDirs.value) {
-      const item = selectionForDir(dir);
-      next = next.filter(
-        (selected) => String(selected.id) !== item.id && !isAncestorSelection(item, selected),
-      );
-    }
-    commitSelections(next);
-    return;
-  }
-  if (headerSelectState.value === "checked") {
-    let next = activeSelections.value;
-    for (const dir of sortedDirs.value) {
-      const item = selectionForDir(dir);
-      next = next.filter(
-        (selected) =>
-          String(selected.id) !== item.id
-          && !isAncestorSelection(selected, item)
-          && !isAncestorSelection(item, selected),
-      );
-    }
-    commitSelections(next);
-    return;
-  }
-  let next = activeSelections.value;
-  for (const dir of sortedDirs.value) {
-    next = withHierarchyExclusive(next, selectionForDir(dir), true);
-  }
-  commitSelections(next);
+  commitSelections(toggleFolderSelection(
+    activeSelections.value,
+    visibleSelections.value,
+    headerSelectState.value,
+    props.inverseSelectionDisplay,
+  ));
 }
 
 function sortClass(key: FolderSortKey): SortOrder | "" {
@@ -491,17 +410,21 @@ function toggleSort(key: FolderSortKey) {
 }
 
 async function load(parentId: string, opts?: { forceRefresh?: boolean }) {
+  const requestSeq = ++loadSeq;
   loading.value = true;
   error.value = "";
   try {
-    dirs.value = await listDirs(parentId, opts);
+    const items = await listDirs(parentId, opts);
+    if (requestSeq !== loadSeq) return false;
+    dirs.value = items;
     return true;
   } catch (e) {
+    if (requestSeq !== loadSeq) return false;
     dirs.value = [];
     error.value = getApiErrorMessage(e, "加载失败");
     return false;
   } finally {
-    loading.value = false;
+    if (requestSeq === loadSeq) loading.value = false;
   }
 }
 
@@ -511,6 +434,7 @@ function resetCreateState() {
 }
 
 function openDir(dir: FileItem) {
+  navigationSeq += 1;
   closeFavoriteMenu();
   breadcrumb.value = [...breadcrumb.value, { id: dir.id, name: dir.name }];
   filterKeyword.value = "";
@@ -522,6 +446,7 @@ function openDir(dir: FileItem) {
 function goTo(index: number) {
   if (index < 0) return;
   if (index >= breadcrumb.value.length - 1) return;
+  navigationSeq += 1;
   closeFavoriteMenu();
   breadcrumb.value = breadcrumb.value.slice(0, index + 1);
   filterKeyword.value = "";
@@ -531,6 +456,7 @@ function goTo(index: number) {
 }
 
 function refresh() {
+  navigationSeq += 1;
   closeFavoriteMenu();
   resetCreateState();
   void load(currentParentId.value, { forceRefresh: true });
@@ -587,6 +513,7 @@ async function submitCreateFolder() {
 
 async function openFavorite(item: BrowserFavoriteItem) {
   if (!item.crumbs.length) return;
+  const requestSeq = ++navigationSeq;
   closeFavoriteMenu();
   const previousBreadcrumb = cloneBreadcrumb(breadcrumb.value);
   const previousFilter = filterKeyword.value;
@@ -596,11 +523,14 @@ async function openFavorite(item: BrowserFavoriteItem) {
   resetCreateState();
   clearSelection();
   const ok = await load(currentParentId.value);
+  if (requestSeq !== navigationSeq) return;
   if (ok) return;
   breadcrumb.value = previousBreadcrumb;
   filterKeyword.value = previousFilter;
   await load(previousBreadcrumb[previousBreadcrumb.length - 1]?.id ?? "");
-  toast.info("收藏夹目录不存在或暂时无法打开");
+  if (requestSeq === navigationSeq) {
+    toast.info("收藏夹目录不存在或暂时无法打开");
+  }
 }
 
 function selectCurrent() {
@@ -878,7 +808,7 @@ watch(
                     <input
                       type="checkbox"
                       :checked="isDisplayChecked(dir)"
-                      :indeterminate="isDisplayPartial(dir)"
+                      :indeterminate="isPartialSelected(dir)"
                       :disabled="selectionState(dir) === 'covered'"
                       :aria-label="`选择 ${dir.name}`"
                       @change="toggleDisplaySelect(dir)"

@@ -352,7 +352,8 @@ async function extract(mode: CaptureMode) {
     }
     // 逐帧提取，实时显示进度；approx=true 走关键帧极速路径，单帧失败快速跳过
     let latest: CoverFile | null = null;
-    let succeeded = 0;
+    let failed = 0;
+    let lastFailure: unknown = null;
     for (let i = 0; i < points.length; i++) {
       statusText.value = `正在提取第 ${i + 1}/${points.length} 帧…`;
       try {
@@ -364,18 +365,33 @@ async function extract(mode: CaptureMode) {
         });
         ensureFileOptions(out);
         latest = out;
-        succeeded++;
-      } catch {
+      } catch (error) {
         // 单帧失败跳过，继续下一帧
+        failed++;
+        lastFailure = error;
       }
     }
+    let newFrameCount = 0;
     if (latest) {
       files.value = files.value.map((file) => file.id === latest!.id ? { ...latest!, frames: latest!.frames ?? [] } : file);
       const newFrames = (latest.frames ?? []).filter((frame) => !previousFrames.has(frame.id));
-      selectedFrame.value = newFrames[0]?.id ?? latest.frames[0]?.id ?? "";
+      newFrameCount = newFrames.length;
+      if (newFrames.length) selectedFrame.value = newFrames[0].id;
     }
     statusText.value = "";
-    toast.success(succeeded > 0 ? `已生成 ${succeeded} 张候选图` : "未能提取到候选画面");
+    if (newFrameCount > 0) {
+      if (failed > 0) {
+        toast.warning(`已新增 ${newFrameCount} 张候选图；${failed} 个时间点提取失败：${getApiErrorMessage(lastFailure, "取帧失败")}`);
+      } else {
+        toast.success(`已新增 ${newFrameCount} 张候选图`);
+      }
+    } else if (failed > 0) {
+      toast.error(`${failed} 个时间点提取失败：${getApiErrorMessage(lastFailure, "未能提取到候选画面")}`);
+    } else if (latest) {
+      toast.info("这些时间点已有相同画面，未新增候选图");
+    } else {
+      toast.error("未能提取到候选画面");
+    }
   } catch (error) {
     toast.error(getApiErrorMessage(error, "提取失败"));
     await load();

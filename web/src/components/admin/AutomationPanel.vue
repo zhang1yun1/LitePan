@@ -499,6 +499,7 @@
           <div v-if="form.trigger_type === 'interval'" class="cfg-row">
             <label>间隔小时</label>
             <input v-model.number="form.trigger_config.interval_hours" class="ctrl" type="number" min="1" max="8760">
+            <div class="field-tip">24 小时及以内按当天间隔运行，跨日回到首次触发时间；超过 24 小时按填写的小时数连续推进。</div>
           </div>
           </template>
         </div>
@@ -689,6 +690,7 @@ const embyLibraries = ref([])
 const embyLibrariesLoading = ref(false)
 const embyLibrariesLoaded = ref(false)
 const embyLibrariesConfigID = ref('')
+let embyLibrariesRequestSeq = 0
 const fnosLibraries = ref([])
 const fnosLibrariesLoading = ref(false)
 const fnosLibrariesLoaded = ref(false)
@@ -1214,6 +1216,7 @@ const resetForm = () => {
   form.trigger_config = normalizeAutomationTriggerConfig()
   form.status = 'running'
   form.actions = []
+  embyLibrariesRequestSeq += 1
   embyLibraries.value = []
   embyLibrariesLoading.value = false
   embyLibrariesLoaded.value = false
@@ -1337,6 +1340,8 @@ const closeConfig = () => {
   // 触发器配置未确认就关闭：还原到打开前的状态（commitTrigger 后 snapshot 已清空，此处为安全兜底）
   if (configMode.value === 'trigger') restoreTrigger()
   configVisible.value = false
+  embyLibrariesRequestSeq += 1
+  embyLibrariesLoading.value = false
   configActionIndex.value = -1
   pendingConfigAction.value = null
   pendingConfigInsertIndex.value = -1
@@ -1607,8 +1612,10 @@ const onStrmTaskChange = (action, taskId) => {
   ensureStrmRunMode(action)
 }
 
-const findEmbyLibraryName = (libraryId) => (
-  embyLibraries.value.find(item => String(item.id) === String(libraryId))?.name || ''
+const findEmbyLibraryName = (libraryId, embyId) => (
+  String(embyId || '') === embyLibrariesConfigID.value
+    ? embyLibraries.value.find(item => String(item.id) === String(libraryId))?.name || ''
+    : ''
 )
 
 const defaultEmbyConfig = () => (
@@ -1631,26 +1638,41 @@ const normalizeEmbyScopedAction = (action) => {
     return
   }
   action.params.library_id = String(action.params.library_id || '').trim()
-  action.params.library_name = findEmbyLibraryName(action.params.library_id) || String(action.params.library_name || '').trim()
+  action.params.library_name = findEmbyLibraryName(action.params.library_id, action.params.emby_id) || String(action.params.library_name || '').trim()
 }
 
 const ensureEmbyLibrariesLoaded = async (force = false) => {
   const action = configAction.value
   const embyId = String(action?.params?.emby_id || '').trim()
+  if (embyLibrariesConfigID.value !== embyId) {
+    // 另一个动作/配置留下的库列表不能继续给当前动作选择；同时作废仍在返回的旧请求。
+    embyLibrariesRequestSeq += 1
+    embyLibrariesLoading.value = false
+    embyLibraries.value = []
+    embyLibrariesLoaded.value = false
+    embyLibrariesConfigID.value = ''
+  }
   if (!findEmbyConfig(embyId)?.emby_url) return
-  if (embyLibrariesLoading.value) return
   if (embyLibrariesLoaded.value && embyLibrariesConfigID.value === embyId && !force) return
+  const requestSeq = ++embyLibrariesRequestSeq
   embyLibrariesLoading.value = true
   try {
-    embyLibraries.value = await fetchEmbyLibraries(embyId)
+    const libraries = await fetchEmbyLibraries(embyId)
+    if (requestSeq !== embyLibrariesRequestSeq) return
+    if (!isEmbyScopedAction(configAction.value) || String(configAction.value?.params?.emby_id || '').trim() !== embyId) return
+    embyLibraries.value = libraries
     embyLibrariesLoaded.value = true
     embyLibrariesConfigID.value = embyId
   } catch (error) {
+    if (requestSeq !== embyLibrariesRequestSeq) return
+    embyLibraries.value = []
+    embyLibrariesLoaded.value = false
+    embyLibrariesConfigID.value = ''
     if (force || !embyLibrariesLoaded.value) {
       toast.error('加载 Emby/Jellyfin 媒体库失败: ' + getApiErrorMessage(error, '请检查 Emby/Jellyfin 配置'))
     }
   } finally {
-    embyLibrariesLoading.value = false
+    if (requestSeq === embyLibrariesRequestSeq) embyLibrariesLoading.value = false
   }
 }
 
@@ -1659,6 +1681,8 @@ const onEmbyConfigChange = (action, embyId) => {
   action.params.emby_id = String(embyId || '')
   action.params.library_id = ''
   action.params.library_name = ''
+  embyLibrariesRequestSeq += 1
+  embyLibrariesLoading.value = false
   embyLibraries.value = []
   embyLibrariesLoaded.value = false
   embyLibrariesConfigID.value = ''
@@ -1679,7 +1703,7 @@ const onEmbyRefreshModeChange = (action, mode) => {
 const onEmbyLibraryChange = (action, libraryId) => {
   if (!isEmbyScopedAction(action)) return
   action.params.library_id = String(libraryId || '')
-  action.params.library_name = findEmbyLibraryName(action.params.library_id)
+  action.params.library_name = findEmbyLibraryName(action.params.library_id, action.params.emby_id)
 }
 
 const isFnosAction = action => ['fnos_scan', 'fnos_refresh_metadata'].includes(action?.type)
@@ -1885,7 +1909,7 @@ const embyRefreshModeLabel = (action) => (
 const embyRefreshTargetLabel = (action) => {
   const embyName = embyDisplayLabel(action)
   if (action?.params?.mode === 'library') {
-    const libraryName = findEmbyLibraryName(action?.params?.library_id) || String(action?.params?.library_name || '').trim() || '未选择媒体库'
+    const libraryName = findEmbyLibraryName(action?.params?.library_id, action?.params?.emby_id) || String(action?.params?.library_name || '').trim() || '未选择媒体库'
     return `${embyName} · ${libraryName}`
   }
   return embyName
