@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"litepan/internal/domain"
 	"litepan/internal/embyproxy"
+	"litepan/internal/fnosproxy"
 	"litepan/internal/strmscrape"
 )
 
@@ -47,6 +49,9 @@ func (s *Service) runRule(queued queuedRun) {
 		return
 	}
 	if queued.organize != nil && !matchesOrganizeCompleted(rule, *queued.organize) {
+		return
+	}
+	if queued.strmUpdated != nil && !matchesStrmUpdated(rule, *queued.strmUpdated) {
 		return
 	}
 	actions := prepareActions(decodeActions(rule.Actions))
@@ -141,6 +146,8 @@ func (s *Service) executeAction(ctx context.Context, action preparedAction, foll
 		return s.runFnosLibraryAction(ctx, parseFnosLibraryActionParams(action.Params), false)
 	case domain.AutomationActionFnosRefreshMetadata:
 		return s.runFnosLibraryAction(ctx, parseFnosLibraryActionParams(action.Params), true)
+	case domain.AutomationActionFnosCompleteMediaInfo:
+		return s.runFnosCompleteMediaInfo(ctx, parseFnosLibraryActionParams(action.Params))
 	default:
 		return actionFailure("动作类型不支持")
 	}
@@ -349,58 +356,218 @@ func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string
 	}
 }
 
+type strmScrapeTaskOutcome struct {
+	TaskID   int64
+	TaskName string
+	Status   string
+	Success  bool
+	Message  string
+	Progress strmscrape.Progress
+	RunError string
+}
+
 func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionParams) map[string]any {
 	if s.strmScrape == nil {
 		return actionFailure("STRM 刮削服务未就绪")
 	}
-	taskID := params.taskID
-	if taskID <= 0 {
-		return actionFailure("未选择 STRM 任务")
+	if params.taskID > 0 {
+		if s.strm == nil {
+			return actionFailure("STRM 服务未就绪")
+		}
+		task, err := s.strm.GetTask(ctx, params.taskID)
+		if err != nil {
+			return actionFailure(err.Error())
+		}
+		outcome, err := s.scrapeStrmTask(ctx, task, params)
+		if err != nil {
+			if ctx.Err() != nil {
+				return actionFailure("本地 STRM 元数据生成等待被取消")
+			}
+			return actionFailure(err.Error())
+		}
+		return strmScrapeTaskResult(outcome, params)
 	}
-	task, err := s.strm.GetTask(ctx, taskID)
+	if s.strm == nil {
+		return actionFailure("STRM 服务未就绪")
+	}
+	tasks, err := s.strm.ListTasks(ctx)
 	if err != nil {
 		return actionFailure(err.Error())
 	}
-	req := strmscrape.RunRequest{
-		StrmTaskID: taskID,
-		WriteMode:  params.writeMode,
+	enabled := make([]*domain.StrmTask, 0, len(tasks))
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		// 运行中的任务或正在生成当前目录的 active 任务仍占用文件锁；本轮跳过。
+		if task.Status == domain.StrmStatusActive && !s.strm.IsTaskFileOperationBusy(task.ID) {
+			enabled = append(enabled, task)
+		}
 	}
-	if err := s.strmScrape.RunAsync(ctx, req); err != nil {
-		return actionFailure(err.Error())
+	sort.Slice(enabled, func(i, j int) bool { return enabled[i].ID < enabled[j].ID })
+	if len(enabled) == 0 {
+		return actionFailure("没有可刮削的 STRM 任务")
+	}
+	outcomes := make([]strmScrapeTaskOutcome, 0, len(enabled))
+	for _, task := range enabled {
+		if err := ctx.Err(); err != nil {
+			return actionFailure("本地 STRM 元数据生成等待被取消")
+		}
+		outcome, err := s.scrapeStrmTask(ctx, task, params)
+		if err != nil {
+			if ctx.Err() != nil {
+				return actionFailure("本地 STRM 元数据生成等待被取消")
+			}
+			outcomes = append(outcomes, strmScrapeTaskOutcome{
+				TaskID: task.ID, TaskName: task.Name, Status: "failed", Message: err.Error(), RunError: err.Error(),
+			})
+			continue
+		}
+		if outcome.Progress.NoWork {
+			outcome.Status = "skipped"
+			outcome.Success = true
+			outcome.Message = strings.TrimSpace(outcome.Progress.Message)
+			if outcome.Message == "" {
+				outcome.Message = "没有可刮削的 STRM 文件，已跳过"
+			}
+		}
+		outcomes = append(outcomes, outcome)
+	}
+	return strmScrapeAllTasksResult(outcomes, params)
+}
+
+func (s *Service) scrapeStrmTask(ctx context.Context, task *domain.StrmTask, params strmScrapeActionParams) (strmScrapeTaskOutcome, error) {
+	if err := s.startStrmScrape(ctx, strmscrape.RunRequest{
+		StrmTaskID: task.ID,
+		WriteMode:  params.writeMode,
+	}); err != nil {
+		return strmScrapeTaskOutcome{}, err
 	}
 	for {
 		progress := s.strmScrape.GetProgress()
 		if !progress.Running {
 			status, success := strmScrapeOutcome(progress, params.failurePolicy)
-			message := strings.TrimSpace(progress.Message)
-			if message == "" {
-				if strings.TrimSpace(progress.Error) == "" {
-					message = "本地 STRM 元数据生成完成"
-				} else {
-					message = "本地 STRM 元数据生成失败"
-				}
-			}
-			if errMsg := strings.TrimSpace(progress.Error); errMsg != "" {
-				message = errMsg
-			} else if status == "partial" {
-				message = fmt.Sprintf("%s（按设置继续联动）", message)
-			}
-			return actionResult(status, success, message, map[string]any{
-				"task_id":        task.ID,
-				"name":           task.Name,
-				"total":          progress.Total,
-				"done":           progress.Done,
-				"skipped":        progress.Skipped,
-				"failed":         progress.Failed,
-				"failure_policy": params.failurePolicy,
-			})
+			return strmScrapeTaskOutcome{
+				TaskID: task.ID, TaskName: task.Name, Status: status, Success: success,
+				Message: strmScrapeMessage(progress, status), Progress: progress,
+			}, nil
 		}
 		select {
 		case <-ctx.Done():
-			return actionFailure("本地 STRM 元数据生成等待被取消")
+			return strmScrapeTaskOutcome{}, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+func (s *Service) startStrmScrape(ctx context.Context, req strmscrape.RunRequest) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err = s.strmScrape.RunAsync(ctx, req); err == nil {
+			return nil
+		}
+		if !strings.Contains(err.Error(), "刮削任务进行中") {
+			return err
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return err
+}
+
+func strmScrapeMessage(progress strmscrape.Progress, status string) string {
+	message := strings.TrimSpace(progress.Message)
+	if message == "" {
+		if strings.TrimSpace(progress.Error) == "" {
+			message = "本地 STRM 元数据生成完成"
+		} else {
+			message = "本地 STRM 元数据生成失败"
+		}
+	}
+	if errMsg := strings.TrimSpace(progress.Error); errMsg != "" {
+		message = errMsg
+	} else if status == "partial" {
+		message = fmt.Sprintf("%s（按设置继续联动）", message)
+	}
+	return message
+}
+
+func strmScrapeTaskResult(outcome strmScrapeTaskOutcome, params strmScrapeActionParams) map[string]any {
+	progress := outcome.Progress
+	return actionResult(outcome.Status, outcome.Success, outcome.Message, map[string]any{
+		"task_id":        outcome.TaskID,
+		"name":           outcome.TaskName,
+		"total":          progress.Total,
+		"done":           progress.Done,
+		"skipped":        progress.Skipped,
+		"failed":         progress.Failed,
+		"failure_policy": params.failurePolicy,
+	})
+}
+
+func strmScrapeAllTasksResult(outcomes []strmScrapeTaskOutcome, params strmScrapeActionParams) map[string]any {
+	aggregate := strmscrape.Progress{}
+	tasks := make([]map[string]any, 0, len(outcomes))
+	var runErrors []string
+	skippedTasks := 0
+	for _, outcome := range outcomes {
+		progress := outcome.Progress
+		aggregate.Total += progress.Total
+		aggregate.Done += progress.Done
+		aggregate.Skipped += progress.Skipped
+		aggregate.Failed += progress.Failed
+		if outcome.Status == "skipped" {
+			skippedTasks++
+		} else if errMsg := strings.TrimSpace(progress.Error); errMsg != "" {
+			runErrors = append(runErrors, fmt.Sprintf("%s: %s", outcome.TaskName, errMsg))
+		}
+		if outcome.RunError != "" {
+			runErrors = append(runErrors, fmt.Sprintf("%s: %s", outcome.TaskName, outcome.RunError))
+		}
+		tasks = append(tasks, map[string]any{
+			"task_id": outcome.TaskID, "name": outcome.TaskName, "status": outcome.Status,
+			"success": outcome.Success, "message": outcome.Message,
+			"total": progress.Total, "done": progress.Done, "skipped": progress.Skipped, "failed": progress.Failed,
+		})
+	}
+	aggregate.Error = strings.Join(runErrors, "；")
+	status, success := strmScrapeOutcome(aggregate, params.failurePolicy)
+	succeeded := aggregate.Done - aggregate.Skipped - aggregate.Failed
+	if succeeded < 0 {
+		succeeded = 0
+	}
+	message := fmt.Sprintf("全部 %d 个STRM任务本地元数据生成完成：成功 %d，跳过 %d", len(outcomes), succeeded, aggregate.Skipped)
+	if aggregate.Error != "" {
+		message = fmt.Sprintf("全部 %d 个STRM任务本地元数据生成失败：%s", len(outcomes), aggregate.Error)
+	} else if status == "partial" {
+		message = fmt.Sprintf("全部 %d 个STRM任务本地元数据生成部分完成：成功 %d，跳过 %d，失败 %d（按设置继续联动）",
+			len(outcomes), succeeded, aggregate.Skipped, aggregate.Failed)
+	} else if status == "failed" {
+		message = fmt.Sprintf("全部 %d 个STRM任务本地元数据生成失败：成功 %d，跳过 %d，失败 %d",
+			len(outcomes), succeeded, aggregate.Skipped, aggregate.Failed)
+	}
+	if skippedTasks > 0 && aggregate.Error == "" {
+		if aggregate.Done == 0 && aggregate.Failed == 0 && aggregate.Skipped == 0 {
+			message = fmt.Sprintf("全部 %d 个STRM任务没有可刮削的 .strm 文件，已跳过", len(outcomes))
+		} else {
+			message += fmt.Sprintf("；跳过 %d 个无可刮削文件的任务", skippedTasks)
+		}
+	}
+	return actionResult(status, success, message, map[string]any{
+		"task_count":     len(outcomes),
+		"skipped_tasks":  skippedTasks,
+		"tasks":          tasks,
+		"total":          aggregate.Total,
+		"done":           aggregate.Done,
+		"skipped":        aggregate.Skipped,
+		"failed":         aggregate.Failed,
+		"failure_policy": params.failurePolicy,
+	})
 }
 
 func strmScrapeOutcome(progress strmscrape.Progress, policy string) (string, bool) {
@@ -506,6 +673,49 @@ func (s *Service) runFnosLibraryAction(ctx context.Context, params fnosLibraryAc
 		message += "：" + params.libraryName
 	}
 	return actionResult("success", true, message, map[string]any{"library_id": params.libraryID, "library_name": params.libraryName})
+}
+
+func (s *Service) runFnosCompleteMediaInfo(ctx context.Context, params fnosLibraryActionParams) map[string]any {
+	if s.fnos == nil {
+		return actionFailure("飞牛影视服务未就绪")
+	}
+	result, err := s.fnos.CompleteMediaInfo(ctx, fnosproxy.CompleteMediaInfoRequest{LibraryID: params.libraryID})
+	if err != nil {
+		return actionResult("failed", false, err.Error(), result)
+	}
+	status, success := "success", true
+	scope := fmt.Sprintf("%d 个条目", result.Scanned)
+	if result.LibraryID == "" {
+		scope = fmt.Sprintf("全部 %d 个媒体库的 %d 个条目", result.Libraries, result.Scanned)
+	}
+	message := fmt.Sprintf("已检查%s，补全 %d 个", scope, result.Completed)
+	if result.Missing == 0 {
+		message = fmt.Sprintf("已检查%s，媒体信息均完整", scope)
+	} else if result.Failed > 0 || result.TimedOut > 0 || result.Unchanged > 0 {
+		status = "partial"
+		message = fmt.Sprintf("已检查%s，补全 %d 个，仍缺失 %d 个，等待超时 %d 个，失败 %d 个",
+			scope, result.Completed, result.Unchanged, result.TimedOut, result.Failed)
+		if result.TimedOut > 0 {
+			message += "；超时条目可能仍在飞牛影视后台处理"
+		}
+		if len(result.FailedItems) > 0 {
+			names := result.FailedItems
+			if len(names) > 3 {
+				names = names[:3]
+			}
+			message += "；失败：" + strings.Join(names, "、")
+			if len(result.FailedItems) > len(names) {
+				message += fmt.Sprintf("等 %d 个", len(result.FailedItems))
+			}
+		}
+		if result.Completed == 0 && result.TimedOut == 0 && result.Unchanged == 0 {
+			status, success = "failed", false
+		}
+	}
+	if result.Skipped > 0 {
+		message += fmt.Sprintf("；跳过 %d 个不适用条目", result.Skipped)
+	}
+	return actionResult(status, success, message, result)
 }
 
 type submitRunResult struct {
@@ -648,6 +858,8 @@ func actionDisplayName(action RuleAction) string {
 		return "飞牛影视扫库"
 	case domain.AutomationActionFnosRefreshMetadata:
 		return "飞牛影视刷新元数据"
+	case domain.AutomationActionFnosCompleteMediaInfo:
+		return "飞牛影视补媒体信息"
 	default:
 		return action.Type
 	}

@@ -344,6 +344,16 @@ func TestValidateRuleAcceptsStrmScrapeAction(t *testing.T) {
 		t.Fatalf("期望校验通过，实际 issues=%#v", result.Issues)
 	}
 
+	all, err := service.ValidateRule(context.Background(), []RuleAction{
+		{ID: "scrape-all", Type: domain.AutomationActionStrmScrape, Params: map[string]any{}},
+	})
+	if err != nil {
+		t.Fatalf("ValidateRule 返回错误: %v", err)
+	}
+	if !all.OK {
+		t.Fatalf("默认全部STRM任务应通过校验，实际 issues=%#v", all.Issues)
+	}
+
 	bad, err := service.ValidateRule(context.Background(), []RuleAction{
 		{ID: "scrape-2", Type: domain.AutomationActionStrmScrape, Params: map[string]any{"task_id": 10, "write_mode": "bad"}},
 	})
@@ -410,8 +420,8 @@ func TestParseLegacyActionParams(t *testing.T) {
 		t.Fatalf("指定实例和媒体库的补全参数有误：%+v", got)
 	}
 
-	if got := parseStrmScrapeActionParams(nil); got.writeMode != "" || got.failurePolicy != strmScrapeFailurePolicyAllFailed {
-		t.Fatalf("旧刮削规则应沿用全局写入模式和默认中断条件：%+v", got)
+	if got := parseStrmScrapeActionParams(nil); got.taskID != 0 || got.writeMode != "" || got.failurePolicy != strmScrapeFailurePolicyAllFailed {
+		t.Fatalf("旧刮削规则应默认全部STRM任务，并沿用全局写入模式和默认中断条件：%+v", got)
 	}
 	for i, action := range decodeActions([]byte(`[
 		{"params":{"library_id":" lib "}},
@@ -467,6 +477,151 @@ func TestStrmScrapeOutcome(t *testing.T) {
 				t.Fatalf("结果 = (%q, %v)，期望 (%q, %v)", status, success, tt.status, tt.success)
 			}
 		})
+	}
+}
+
+type fakeStrmScrapeRunner struct {
+	mu         sync.Mutex
+	requests   []strmscrape.RunRequest
+	progresses map[int64]strmscrape.Progress
+	runErrors  map[int64]error
+	current    strmscrape.Progress
+}
+
+func (f *fakeStrmScrapeRunner) RunAsync(_ context.Context, req strmscrape.RunRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	if err := f.runErrors[req.StrmTaskID]; err != nil {
+		return err
+	}
+	progress := f.progresses[req.StrmTaskID]
+	progress.TaskID = req.StrmTaskID
+	progress.Running = false
+	f.current = progress
+	return nil
+}
+
+func (f *fakeStrmScrapeRunner) GetProgress() strmscrape.Progress {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.current
+}
+
+func (f *fakeStrmScrapeRunner) requestTaskIDs() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ids := make([]int64, 0, len(f.requests))
+	for _, req := range f.requests {
+		ids = append(ids, req.StrmTaskID)
+	}
+	return ids
+}
+
+func TestRunStrmScrapeAllEnabledTasks(t *testing.T) {
+	repo := newStrmTaskRepo(
+		&domain.StrmTask{ID: 30, Name: "已暂停", Status: domain.StrmStatusPaused},
+		&domain.StrmTask{ID: 20, Name: "运行中", Status: domain.StrmStatusRunning},
+		&domain.StrmTask{ID: 10, Name: "已启用", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 15, Name: "已启用二", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 12, Name: "正在生成当前目录", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 40, Name: "异常", Status: domain.StrmStatusError},
+	)
+	strmSvc := strm.NewService(strm.ServiceOptions{Repo: repo})
+	releaseLock, locked := strmSvc.TryBeginTaskFileOperation(12)
+	if !locked {
+		t.Fatal("测试夹具：任务 12 应能先占用文件锁")
+	}
+	t.Cleanup(releaseLock)
+	fake := &fakeStrmScrapeRunner{progresses: map[int64]strmscrape.Progress{
+		10: {Total: 5, Done: 5, Skipped: 2, Message: "任务 10 完成"},
+		15: {Total: 3, Done: 3, Skipped: 1, Failed: 1, Message: "任务 15 完成"},
+	}}
+	svc := New(Options{Strm: strmSvc})
+	svc.strmScrape = fake
+
+	result := svc.runStrmScrape(t.Context(), parseStrmScrapeActionParams(map[string]any{"write_mode": "overwrite"}))
+	if result["status"] != "partial" || result["success"] != true {
+		t.Fatalf("默认策略下跨任务汇总应为部分成功: %#v", result)
+	}
+	if got := fake.requestTaskIDs(); !slices.Equal(got, []int64{10, 15}) {
+		t.Fatalf("应依次刮削已启用任务: %v", got)
+	}
+	for _, req := range fake.requests {
+		if req.WriteMode != "overwrite" {
+			t.Fatalf("写入策略未传给任务 %d: %#v", req.StrmTaskID, req)
+		}
+	}
+	data, _ := result["data"].(map[string]any)
+	if data["task_count"] != 2 || data["total"] != 8 || data["done"] != 8 ||
+		data["skipped"] != 3 || data["failed"] != 1 {
+		t.Fatalf("汇总结果不正确: %#v", data)
+	}
+	tasks, _ := data["tasks"].([]map[string]any)
+	if len(tasks) != 2 || tasks[0]["name"] != "已启用" || tasks[1]["name"] != "已启用二" ||
+		tasks[0]["status"] != "success" || tasks[1]["status"] != "partial" {
+		t.Fatalf("任务明细不正确: %#v", tasks)
+	}
+}
+
+func TestRunStrmScrapeAllTasksSkipsNoWorkTask(t *testing.T) {
+	repo := newStrmTaskRepo(
+		&domain.StrmTask{ID: 1, Name: "空任务", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 2, Name: "有内容", Status: domain.StrmStatusActive},
+	)
+	strmSvc := strm.NewService(strm.ServiceOptions{Repo: repo})
+	fake := &fakeStrmScrapeRunner{progresses: map[int64]strmscrape.Progress{
+		1: {NoWork: true, Message: "当前刮削范围内没有 .strm 文件", Error: "VALIDATION: 当前刮削范围内没有 .strm 文件"},
+		2: {Total: 1, Done: 1},
+	}}
+	svc := New(Options{Strm: strmSvc})
+	svc.strmScrape = fake
+
+	result := svc.runStrmScrape(t.Context(), parseStrmScrapeActionParams(nil))
+	if result["status"] != "success" || result["success"] != true ||
+		!strings.Contains(anyString(result["message"]), "无可刮削文件的任务") {
+		t.Fatalf("无内容任务应跳过而不是拖垮整步: %#v", result)
+	}
+	data, _ := result["data"].(map[string]any)
+	if data["task_count"] != 2 || data["skipped_tasks"] != 1 || data["done"] != 1 {
+		t.Fatalf("无内容任务汇总不正确: %#v", data)
+	}
+	tasks, _ := data["tasks"].([]map[string]any)
+	if len(tasks) != 2 || tasks[0]["status"] != "skipped" || tasks[0]["success"] != true {
+		t.Fatalf("无内容任务明细不正确: %#v", tasks)
+	}
+}
+
+func TestRunStrmScrapeAllTasksContinuesAfterTaskStartError(t *testing.T) {
+	repo := newStrmTaskRepo(
+		&domain.StrmTask{ID: 1, Name: "任务一", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 2, Name: "任务二", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 3, Name: "任务三", Status: domain.StrmStatusActive},
+	)
+	strmSvc := strm.NewService(strm.ServiceOptions{Repo: repo})
+	fake := &fakeStrmScrapeRunner{
+		progresses: map[int64]strmscrape.Progress{
+			1: {Total: 1, Done: 1},
+			3: {Total: 1, Done: 1},
+		},
+		runErrors: map[int64]error{2: errors.New("该 STRM 任务正在运行，请稍后再刮削")},
+	}
+	svc := New(Options{Strm: strmSvc})
+	svc.strmScrape = fake
+
+	result := svc.runStrmScrape(t.Context(), parseStrmScrapeActionParams(nil))
+	if result["status"] != "failed" || result["success"] != false ||
+		!strings.Contains(anyString(result["message"]), "任务二") {
+		t.Fatalf("任务启动失败应汇总为失败: %#v", result)
+	}
+	if got := fake.requestTaskIDs(); !slices.Equal(got, []int64{1, 2, 3}) {
+		t.Fatalf("一个任务失败后仍应继续后续任务: %v", got)
+	}
+	data, _ := result["data"].(map[string]any)
+	tasks, _ := data["tasks"].([]map[string]any)
+	if len(tasks) != 3 || tasks[1]["status"] != "failed" ||
+		!strings.Contains(anyString(tasks[1]["message"]), "正在运行") {
+		t.Fatalf("失败任务明细不正确: %#v", tasks)
 	}
 }
 
@@ -1216,7 +1371,21 @@ func newStrmTaskRepo(tasks ...*domain.StrmTask) *strmTaskRepo {
 
 func (r *strmTaskRepo) Create(context.Context, *domain.StrmTask) (int64, error) { return 0, nil }
 func (r *strmTaskRepo) Delete(context.Context, int64) error                     { return nil }
-func (r *strmTaskRepo) List(context.Context) ([]*domain.StrmTask, error)        { return nil, nil }
+func (r *strmTaskRepo) List(context.Context) ([]*domain.StrmTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := make([]int64, 0, len(r.tasks))
+	for id := range r.tasks {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	tasks := make([]*domain.StrmTask, 0, len(ids))
+	for _, id := range ids {
+		task := *r.tasks[id]
+		tasks = append(tasks, &task)
+	}
+	return tasks, nil
+}
 func (r *strmTaskRepo) ListByAccount(context.Context, int64) ([]*domain.StrmTask, error) {
 	return nil, nil
 }

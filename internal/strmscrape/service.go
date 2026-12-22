@@ -487,7 +487,12 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 	}
 	if st, serr := os.Stat(root); serr != nil || !st.IsDir() {
 		if serr != nil && os.IsNotExist(serr) {
-			return domain.Errorf(domain.CodeValidation, "STRM 输出目录不存在：%s", root)
+			message := fmt.Sprintf("STRM 输出目录不存在：%s", root)
+			s.setProgress(func(p *Progress) {
+				p.Total, p.Done, p.Skipped, p.Failed = 0, 0, 0, 0
+				p.Message, p.Error, p.CurrentItemID, p.NoWork = message, "", "", true
+			})
+			return domain.Errorf(domain.CodeValidation, "%s", message)
 		}
 		return domain.Errorf(domain.CodeValidation, "STRM 输出目录无效：%s", root)
 	}
@@ -504,6 +509,7 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 			p.CurrentItemID = ""
 			p.Message = "当前刮削范围内没有 .strm 文件"
 			p.Error = ""
+			p.NoWork = true
 		})
 		return domain.Errorf(domain.CodeValidation, "当前刮削范围内没有 .strm 文件：%s", root)
 	}

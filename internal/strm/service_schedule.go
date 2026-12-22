@@ -156,7 +156,13 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 
 	go func() {
 		var outcome StrmRunOutcome
-		defer releaseFiles()
+		var afterRelease func()
+		defer func() {
+			releaseFiles()
+			if afterRelease != nil {
+				afterRelease()
+			}
+		}()
 		defer func() {
 			s.mu.Lock()
 			s.clearTaskRunState(task.ID, task.AccountID)
@@ -270,6 +276,10 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 			if err == nil && result.Protected {
 				s.notifyScanProtected(task, result.ProtectReason)
 			}
+		}
+		if err == nil && !paused && (result.GeneratedCount > 0 || result.UpdatedCount > 0) {
+			// 发布事件前先让本次任务的文件锁释放，避免关联动作立即刮削触发任务时被拒绝。
+			afterRelease = func() { s.publishStrmUpdated(task, result, request.source) }
 		}
 	}()
 }

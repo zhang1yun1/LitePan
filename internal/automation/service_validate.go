@@ -19,10 +19,22 @@ func actionIssue(index int, actionType, message string) ValidationIssue {
 }
 
 func (s *Service) ValidateRule(ctx context.Context, actions []RuleAction) (ValidationResult, error) {
-	return s.validateRule(ctx, actions, nil)
+	return s.validateRule(ctx, actions, nil, "")
 }
 
-func (s *Service) validateRule(ctx context.Context, actions []RuleAction, triggerTask *domain.MediaOrganizeTask) (ValidationResult, error) {
+func (s *Service) ValidateRuleForTrigger(ctx context.Context, triggerType string, triggerConfig map[string]any, actions []RuleAction) (ValidationResult, error) {
+	triggerType = strings.TrimSpace(triggerType)
+	var triggerTask *domain.MediaOrganizeTask
+	if triggerType == domain.AutomationTriggerOrganizeCompleted && s.organize != nil {
+		params := parseOrganizeActionParams(triggerConfig)
+		if params.taskID != "" {
+			triggerTask, _ = s.organize.GetSavedTask(ctx, params.taskID)
+		}
+	}
+	return s.validateRule(ctx, actions, triggerTask, triggerType)
+}
+
+func (s *Service) validateRule(ctx context.Context, actions []RuleAction, triggerTask *domain.MediaOrganizeTask, triggerType string) (ValidationResult, error) {
 	issues := make([]ValidationIssue, 0)
 	organizeTasks := map[string]*domain.MediaOrganizeTask{}
 	strmTasks := map[int64]*domain.StrmTask{}
@@ -51,6 +63,10 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 			}
 			organizeActions = append(organizeActions, indexedValidationTask[domain.MediaOrganizeTask]{index: index, task: task})
 		case domain.AutomationActionStrm:
+			if triggerType == domain.AutomationTriggerStrmUpdated {
+				issues = append(issues, actionIssue(index, action.Type, "STRM 更新触发的联动不能再执行 STRM 任务，以免循环触发"))
+				continue
+			}
 			taskID := parseStrmScanParams(action.Params).taskID
 			if taskID <= 0 {
 				issues = append(issues, actionIssue(index, action.Type, "未选择 STRM 任务"))
@@ -65,11 +81,7 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 		case domain.AutomationActionStrmScrape:
 			params := parseStrmScrapeActionParams(action.Params)
 			taskID := params.taskID
-			if taskID <= 0 {
-				issues = append(issues, actionIssue(index, action.Type, "未选择 STRM 任务"))
-				continue
-			}
-			if loadValidationTask(ctx, strmTasks, taskID, s.strm.GetTask) == nil {
+			if taskID > 0 && loadValidationTask(ctx, strmTasks, taskID, s.strm.GetTask) == nil {
 				issues = append(issues, actionIssue(index, action.Type, "STRM 任务不存在"))
 				continue
 			}
@@ -97,15 +109,12 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 			if s.emby == nil || !s.hasEmbyConfig(params.configID) {
 				issues = append(issues, actionIssue(index, action.Type, "所选 Emby/Jellyfin 配置不存在"))
 			}
-		case domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata:
+		case domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata, domain.AutomationActionFnosCompleteMediaInfo:
 			if s.fnos == nil || !s.fnos.ManagementConfigured() {
 				issues = append(issues, actionIssue(index, action.Type, "请先在飞牛影视反代中配置管理权限"))
 				continue
 			}
 			params := parseFnosLibraryActionParams(action.Params)
-			if params.libraryID == "" {
-				issues = append(issues, actionIssue(index, action.Type, "请选择飞牛影视媒体库"))
-			}
 			if action.Type == domain.AutomationActionFnosRefreshMetadata {
 				if params.refreshMode != 0 && params.refreshMode != 1 {
 					issues = append(issues, actionIssue(index, action.Type, "飞牛影视元数据刷新方式无效"))
@@ -223,7 +232,8 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 	in.TriggerType = strings.TrimSpace(in.TriggerType)
 	switch in.TriggerType {
 	case domain.AutomationTriggerDaily, domain.AutomationTriggerInterval, domain.AutomationTriggerAdvanced,
-		domain.AutomationTriggerWebhook, domain.AutomationTriggerOfflineDownload, domain.AutomationTriggerOrganizeCompleted:
+		domain.AutomationTriggerWebhook, domain.AutomationTriggerOfflineDownload, domain.AutomationTriggerOrganizeCompleted,
+		domain.AutomationTriggerStrmUpdated:
 	default:
 		return in, domain.Errorf(domain.CodeValidation, "触发条件不支持")
 	}
@@ -284,6 +294,8 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 			return in, err
 		}
 		in.TriggerConfig = map[string]any{"task_id": params.taskID, "max_risk_percent": params.maxRiskPercent}
+	case domain.AutomationTriggerStrmUpdated:
+		in.TriggerConfig = map[string]any{}
 	}
 	if in.Status != domain.AutomationStatusRunning && in.Status != domain.AutomationStatusPaused {
 		in.Status = domain.AutomationStatusRunning
@@ -300,7 +312,7 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 		}
 		in.Actions[i].Type = strings.TrimSpace(in.Actions[i].Type)
 		switch in.Actions[i].Type {
-		case domain.AutomationActionOrganize, domain.AutomationActionStrm, domain.AutomationActionStrmScrape, domain.AutomationActionCacheClear, domain.AutomationActionDelay, domain.AutomationActionEmbyRefresh, domain.AutomationActionEmbyCompleteMediaInfo, domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata:
+		case domain.AutomationActionOrganize, domain.AutomationActionStrm, domain.AutomationActionStrmScrape, domain.AutomationActionCacheClear, domain.AutomationActionDelay, domain.AutomationActionEmbyRefresh, domain.AutomationActionEmbyCompleteMediaInfo, domain.AutomationActionFnosScan, domain.AutomationActionFnosRefreshMetadata, domain.AutomationActionFnosCompleteMediaInfo:
 		default:
 			return in, domain.Errorf(domain.CodeValidation, "存在不支持的动作")
 		}
@@ -309,7 +321,7 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 		}
 		in.Actions[i].Condition = normalizedCondition(in.Actions[i].Condition, i)
 	}
-	validation, err := s.validateRule(ctx, in.Actions, triggerTask)
+	validation, err := s.validateRule(ctx, in.Actions, triggerTask, in.TriggerType)
 	if err != nil {
 		return in, err
 	}

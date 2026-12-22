@@ -20,6 +20,8 @@ type CurrentDirectoryResult struct {
 	MatchedTaskID      int64
 	Created            int64
 	Updated            int64
+	StrmGeneratedCount int64
+	StrmUpdatedCount   int64
 	SkippedExisting    int64
 	SkippedConflict    int64
 	SkippedPathTooLong int64
@@ -102,7 +104,13 @@ func (s *Service) GenerateCurrentDirectory(ctx context.Context, accountID int64,
 	if !ok {
 		return out, domain.Errorf(domain.CodeValidation, "该任务正在运行或刮削元数据，请稍后再试")
 	}
-	defer releaseFiles()
+	var afterRelease func()
+	defer func() {
+		releaseFiles()
+		if afterRelease != nil {
+			afterRelease()
+		}
+	}()
 	out.MatchedTaskID = work.task.ID
 	out.MediaCount = int64(len(work.selected))
 	out.SkippedConflict = work.skippedConflict
@@ -143,6 +151,16 @@ func (s *Service) GenerateCurrentDirectory(ctx context.Context, accountID int64,
 		default:
 			out.SkippedExisting++
 		}
+		switch plan.action {
+		case strmFileCreate:
+			out.StrmGeneratedCount++
+		case strmFileUpdate:
+			out.StrmUpdatedCount++
+		default:
+			if plan.moveLegacy {
+				out.StrmUpdatedCount++
+			}
+		}
 	}
 
 	var plan scanCleanupPlan
@@ -182,6 +200,16 @@ func (s *Service) GenerateCurrentDirectory(ctx context.Context, accountID int64,
 	}
 
 	out.Deleted, err = plan.apply(ctx, nil)
+	if err == nil && (out.Created > 0 || out.Updated > 0) {
+		// 发布事件前先让本次任务的文件锁释放，避免关联动作立即刮削触发任务时被拒绝。
+		afterRelease = func() {
+			s.publishStrmUpdated(work.task, ScanResult{
+				StrmGeneratedCount: out.StrmGeneratedCount,
+				StrmUpdatedCount:   out.StrmUpdatedCount,
+				RemovedCount:       out.Deleted,
+			}, domain.StrmRunManual)
+		}
+	}
 	return out, err
 }
 

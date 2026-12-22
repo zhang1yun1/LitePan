@@ -39,6 +39,27 @@ func scopedScrapeService(t *testing.T, host string) (*Service, string) {
 	return svc, show
 }
 
+func TestScrapeNoWorkSetsProgressFlag(t *testing.T) {
+	svc, show := scopedScrapeService(t, "http://127.0.0.1:1")
+	root := filepath.Dir(show)
+	if err := os.RemoveAll(show); err != nil {
+		t.Fatal(err)
+	}
+	err := svc.run(t.Context(), RunRequest{StrmTaskID: 1})
+	if err == nil || !strings.Contains(err.Error(), "没有 .strm 文件") || !svc.GetProgress().NoWork {
+		t.Fatalf("空输出范围应标记 NoWork: %v, %+v", err, svc.GetProgress())
+	}
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	err = svc.run(t.Context(), RunRequest{StrmTaskID: 1})
+	progress := svc.GetProgress()
+	if err == nil || !strings.Contains(err.Error(), "输出目录不存在") || !progress.NoWork ||
+		!strings.Contains(progress.Message, "输出目录不存在") {
+		t.Fatalf("不存在的输出目录应标记 NoWork: %v, %+v", err, progress)
+	}
+}
+
 func TestClearMatchKeepsUnrelatedMetadata(t *testing.T) {
 	svc, show := scopedScrapeService(t, "")
 	remove := []string{"A.nfo", "tvshow.nfo", "poster.jpg", "clearlogo.png", "season01-poster.jpg",

@@ -77,6 +77,9 @@ type Service struct {
 	cacheEntries           map[*cachedSource]struct{}
 	cacheConfig            string
 	cacheConfigInitialized bool
+
+	mediaInfoMu      sync.Mutex
+	mediaInfoRunning map[string]struct{}
 }
 
 type Options struct {

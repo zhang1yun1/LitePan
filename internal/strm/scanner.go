@@ -63,14 +63,16 @@ type ScanDeps struct {
 }
 
 type ScanResult struct {
-	ScannedCount   int64
-	GeneratedCount int64
-	UpdatedCount   int64
-	RemovedCount   int64
-	Protected      bool   // 安全保护阻止了本次本地清理
-	ProtectReason  string // 保护原因（写入任务状态与通知）
-	Failures       []ScanFailure
-	fullScope      bool
+	ScannedCount       int64
+	GeneratedCount     int64 // 界面统计，含同步下载的元数据
+	UpdatedCount       int64 // 界面统计，含 full_sync 的未变化重写
+	RemovedCount       int64
+	StrmGeneratedCount int64  // 本次实际新增的 STRM 文件，事件判据
+	StrmUpdatedCount   int64  // 本次实际更新/迁移的 STRM 文件，事件判据
+	Protected          bool   // 安全保护阻止了本次本地清理
+	ProtectReason      string // 保护原因（写入任务状态与通知）
+	Failures           []ScanFailure
+	fullScope          bool
 }
 
 type scanScope struct {
@@ -320,6 +322,16 @@ func (f scanFinalizer) writeStrm(selected []mediaCandidate, owners scanOwnership
 			result.GeneratedCount++
 		case strmFileUpdate:
 			result.UpdatedCount++
+		}
+		switch plan.action {
+		case strmFileCreate:
+			result.StrmGeneratedCount++
+		case strmFileUpdate:
+			result.StrmUpdatedCount++
+		default:
+			if plan.moveLegacy {
+				result.StrmUpdatedCount++
+			}
 		}
 	}
 	return result, seen

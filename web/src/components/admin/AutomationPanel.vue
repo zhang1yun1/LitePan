@@ -532,7 +532,7 @@
           <template v-else-if="configAction.type === 'strm_scrape'">
             <div class="cfg-row">
               <label>STRM任务</label>
-              <AppSelect v-model="configAction.params.task_id" :options="strmTaskOptions" placeholder="请选择STRM任务" />
+              <AppSelect v-model="configAction.params.task_id" :options="strmScrapeTaskOptions" placeholder="全部STRM任务" />
             </div>
             <div class="cfg-row">
               <label>写入策略</label>
@@ -542,7 +542,7 @@
               <label>联动中断条件</label>
               <AppSelect v-model="configAction.params.failure_policy" :options="strmScrapeFailurePolicyOptions" />
             </div>
-            <div class="field-tip">仅控制单个影片刮削失败时是否继续；配置错误、任务取消或服务异常仍会中断联动。</div>
+            <div class="field-tip">默认对全部 STRM 任务依次执行。仅控制单个影片刮削失败时是否继续；配置错误、任务取消或服务异常仍会中断联动。</div>
           </template>
           <template v-else-if="configAction.type === 'delay'">
             <div class="cfg-row">
@@ -561,19 +561,15 @@
               />
             </div>
             <div class="cfg-row">
-              <label>执行范围</label>
-              <AppSelect v-model="configAction.params.mode" :options="embyRefreshModeOptions" @update:model-value="mode => onEmbyRefreshModeChange(configAction, mode)" />
-            </div>
-            <div v-if="configAction.params.mode === 'library'" class="cfg-row">
               <label>媒体库</label>
               <AppSelect
                 v-model="configAction.params.library_id"
-                :options="embyLibraryOptions"
+                :options="embyLibraryOptionsWithAll"
                 :disabled="embyLibrariesLoading || !configAction.params.emby_id"
-                :placeholder="embyLibrariesLoading ? '正在加载媒体库...' : '请选择媒体库'"
+                :placeholder="embyLibrariesLoading ? '正在加载媒体库...' : (configAction.params.emby_id ? '全部媒体库' : '请先选择 Emby/Jellyfin 配置')"
                 @update:model-value="libraryId => onEmbyLibraryChange(configAction, libraryId)"
               />
-              <div class="field-tip">媒体库列表从 Emby/Jellyfin 实时拉取，仅在配置该动作时按需加载。</div>
+              <div class="field-tip">媒体库列表从 Emby/Jellyfin 实时拉取；默认全部媒体库，也可指定单个。</div>
               <button class="inline-link-btn" type="button" :disabled="embyLibrariesLoading || !configAction.params.emby_id" @click="ensureEmbyLibrariesLoaded(true)">
                 {{ embyLibrariesLoading ? '加载中...' : '刷新媒体库列表' }}
               </button>
@@ -584,12 +580,12 @@
               <label>媒体库</label>
               <AppSelect
                 v-model="configAction.params.library_id"
-                :options="fnosLibraryOptions"
+                :options="fnosLibraryOptionsWithAll"
                 :disabled="fnosLibrariesLoading || !options.fnos_management_ready"
                 :placeholder="fnosLibrariesLoading ? '正在加载媒体库...' : options.fnos_management_ready ? '请选择媒体库' : '请先配置飞牛管理权限'"
                 @update:model-value="libraryId => onFnosLibraryChange(configAction, libraryId)"
               />
-              <div class="field-tip">媒体库列表从飞牛影视实时拉取；管理账号只用于执行这两个动作。</div>
+              <div class="field-tip">媒体库列表从飞牛影视实时拉取；默认全部媒体库，也可指定单个。管理账号只用于执行这些飞牛影视动作。</div>
               <button class="inline-link-btn" type="button" :disabled="fnosLibrariesLoading || !options.fnos_management_ready" @click="ensureFnosLibrariesLoaded(true)">
                 {{ fnosLibrariesLoading ? '加载中...' : '刷新媒体库列表' }}
               </button>
@@ -721,12 +717,15 @@ const dragGhost = reactive({
   width: 0
 })
 
-const normalizeEmbyActionParams = params => ({
-  emby_id: String(params.emby_id || defaultEmbyConfig()?.id || ''),
-  mode: params.mode === 'library' ? 'library' : 'global',
-  library_id: String(params.library_id || ''),
-  library_name: String(params.library_name || '')
-})
+const normalizeEmbyActionParams = params => {
+  const libraryId = String(params.library_id || '').trim()
+  return {
+    emby_id: String(params.emby_id || defaultEmbyConfig()?.id || ''),
+    mode: libraryId ? 'library' : 'global',
+    library_id: libraryId,
+    library_name: libraryId ? String(params.library_name || '') : ''
+  }
+}
 
 const canApplyEmbyAction = action => Boolean(findEmbyConfig(action?.params?.emby_id)?.emby_url) && (
   action?.params?.mode !== 'library' || Boolean(String(action?.params?.library_id || '').trim())
@@ -766,7 +765,8 @@ const triggerGroups = [
     items: [
       { value: 'external_event', label: '第三方通知', icon: 'plug', desc: '外部程序调用 Webhook 接口时触发' },
       { value: 'offline_download', label: '离线下载完成', icon: 'cloud-arrow-down', desc: '指定目录或其子目录中的离线任务完成后触发' },
-      { value: 'organize_completed', label: '整理完成', icon: 'folder-tree', desc: '手动完成指定整理任务且结果达标后触发' }
+      { value: 'organize_completed', label: '整理完成', icon: 'folder-tree', desc: '手动完成指定整理任务且结果达标后触发' },
+      { value: 'strm_updated', label: 'STRM 更新', icon: 'rotate', desc: '任意 STRM 任务完成且有新增或更新时触发' }
     ]
   }
 ]
@@ -816,15 +816,15 @@ const ACTION_DEFINITIONS = {
     label: '生成本地STRM元数据',
     optionLabel: '生成本地STRM元数据',
     icon: 'images',
-    desc: '对该 STRM 任务执行本地元数据刮削',
+    desc: '对 STRM 任务执行本地元数据刮削；默认全部 STRM 任务',
     normalize: params => ({
-      task_id: params.task_id ? Number(params.task_id) : '',
+      task_id: params.task_id ? Number(params.task_id) : 0,
       write_mode: params.write_mode === 'overwrite' ? 'overwrite' : 'missing_only',
       failure_policy: ['any_failed', 'never'].includes(params.failure_policy) ? params.failure_policy : 'all_failed'
     }),
-    canApply: action => Number(action.params.task_id || 0) > 0,
-    nodeTitle: action => `刮削「${findTaskLabel('strm', action.params.task_id)}」`,
-    previewTitle: action => `生成本地STRM元数据[${findTaskLabel('strm', action.params.task_id)}]`
+    canApply: () => true,
+    nodeTitle: action => `刮削「${Number(action.params.task_id) > 0 ? findTaskLabel('strm', action.params.task_id) : '全部STRM任务'}」`,
+    previewTitle: action => `生成本地STRM元数据[${Number(action.params.task_id) > 0 ? findTaskLabel('strm', action.params.task_id) : '全部STRM任务'}]`
   },
   delay: {
     group: 'flow',
@@ -844,8 +844,8 @@ const ACTION_DEFINITIONS = {
     icon: 'server',
     desc: '通知 Emby/Jellyfin 扫描全部媒体库，或只扫描指定媒体库',
     ...embyScopedActionDefinition,
-    nodeTitle: action => `Emby/JF ${embyRefreshModeLabel(action)}「${embyRefreshTargetLabel(action)}」`,
-    previewTitle: action => `Emby/JF ${embyRefreshModeLabel(action)}[${embyRefreshTargetLabel(action)}]`
+    nodeTitle: action => `Emby/JF 扫库「${embyRefreshTargetLabel(action)}」`,
+    previewTitle: action => `Emby/JF 扫库[${embyRefreshTargetLabel(action)}]`
   },
   emby_complete_media_info: {
     group: 'media',
@@ -862,9 +862,12 @@ const ACTION_DEFINITIONS = {
     label: '飞牛影视扫库',
     optionLabel: '飞牛影视扫库',
     icon: 'server',
-    desc: '通知飞牛影视扫描指定媒体库，让新增影片入库',
-    normalize: params => ({ library_id: String(params.library_id || ''), library_name: String(params.library_name || '') }),
-    canApply: action => Boolean(options.value.fnos_management_ready && String(action.params.library_id || '').trim()),
+    desc: '通知飞牛影视扫描媒体库，让新增影片入库（默认全部）',
+    normalize: params => {
+      const libraryId = String(params.library_id || '').trim()
+      return { library_id: libraryId, library_name: libraryId ? String(params.library_name || '') : '全部媒体库' }
+    },
+    canApply: () => Boolean(options.value.fnos_management_ready),
     nodeTitle: action => `飞牛影视扫库「${action.params.library_name || '未选择'}」`,
     previewTitle: action => `飞牛影视扫库[${action.params.library_name || '未选择'}]`
   },
@@ -873,15 +876,32 @@ const ACTION_DEFINITIONS = {
     label: '飞牛影视刷新元数据',
     optionLabel: '飞牛影视刷新元数据',
     icon: 'rotate',
-    desc: '通知飞牛影视刷新指定媒体库的元数据',
+    desc: '通知飞牛影视刷新媒体库的元数据（默认全部）',
     normalize: params => ({
-      library_id: String(params.library_id || ''),
-      library_name: String(params.library_name || ''),
+      library_id: String(params.library_id || '').trim(),
+      library_name: String(params.library_id || '').trim() ? String(params.library_name || '') : '全部媒体库',
       refresh_mode: Number(params.refresh_mode) === 0 ? 0 : 1
     }),
-    canApply: action => Boolean(options.value.fnos_management_ready && String(action.params.library_id || '').trim()),
+    canApply: () => Boolean(options.value.fnos_management_ready),
     nodeTitle: action => `飞牛影视刷新元数据「${action.params.library_name || '未选择'}」`,
     previewTitle: action => `飞牛影视刷新元数据[${action.params.library_name || '未选择'}]`
+  },
+  fnos_complete_media_info: {
+    group: 'media',
+    label: '飞牛影视补媒体信息',
+    optionLabel: '飞牛影视补媒体信息',
+    icon: 'circle-info',
+    desc: '检查飞牛影视媒体库中缺少媒体流的电影/剧集（默认全部），调用播放探测补齐信息',
+    normalize: params => {
+      const libraryId = String(params.library_id || '').trim()
+      return {
+        library_id: libraryId,
+        library_name: libraryId ? String(params.library_name || '') : '全部媒体库'
+      }
+    },
+    canApply: () => Boolean(options.value.fnos_management_ready),
+    nodeTitle: action => `飞牛影视补媒体信息「${action.params.library_name || '未选择'}」`,
+    previewTitle: action => `飞牛影视补媒体信息[${action.params.library_name || '未选择'}]`
   }
 }
 
@@ -943,6 +963,10 @@ const strmTaskOptions = computed(() => options.value.strm_tasks.map(task => ({
   value: Number(task.id),
   label: `${task.name || task.id}${task.branch_check_enabled ? '（分支）' : ''}`
 })))
+const strmScrapeTaskOptions = computed(() => [
+  { value: 0, label: '全部STRM任务' },
+  ...strmTaskOptions.value
+])
 
 const strmScrapeWriteModeOptions = [
   { value: 'missing_only', label: '仅补缺（推荐）' },
@@ -953,11 +977,6 @@ const strmScrapeFailurePolicyOptions = [
   { value: 'all_failed', label: '全部失败才中断（默认，推荐）' },
   { value: 'any_failed', label: '任一失败即中断' },
   { value: 'never', label: '失败也继续' }
-]
-
-const embyRefreshModeOptions = [
-  { value: 'global', label: '全局媒体库扫描' },
-  { value: 'library', label: '指定媒体库扫描' }
 ]
 
 const fnosRefreshModeOptions = [
@@ -974,7 +993,15 @@ const embyLibraryOptions = computed(() => embyLibraries.value.map(item => ({
   value: item.id,
   label: item.name
 })))
+const embyLibraryOptionsWithAll = computed(() => [
+  { value: '', label: '全部媒体库' },
+  ...embyLibraryOptions.value
+])
 const fnosLibraryOptions = computed(() => fnosLibraries.value.map(item => ({ value: item.id, label: item.name })))
+const fnosLibraryOptionsWithAll = computed(() => [
+  { value: '', label: '全部媒体库' },
+  ...fnosLibraryOptions.value
+])
 
 const linkedActionItems = computed(() => (
   form.actions
@@ -1030,6 +1057,7 @@ const triggerNodeTitle = computed(() => {
       ? `整理完成：${findTaskLabel('organize', form.trigger_config.task_id)}`
       : '整理完成'
   }
+  if (form.trigger_type === 'strm_updated') return 'STRM 更新'
   return form.trigger_config.time ? `每天 ${form.trigger_config.time}` : '每天定时'
 })
 
@@ -1046,6 +1074,8 @@ const triggerNodeSub = computed(() => (
     ? '任务目标位于所选目录或其子目录时触发'
     : form.trigger_type === 'organize_completed'
     ? `允许异常比例 ${form.trigger_config.max_risk_percent}%`
+    : form.trigger_type === 'strm_updated'
+    ? '任意 STRM 任务有新增或更新时触发'
     : '每天到点自动启动联动'
 ))
 
@@ -1098,6 +1128,7 @@ const triggerReady = computed(() => {
     return organizeTaskOptions.value.some(task => task.value === task_id) &&
       Number.isInteger(max_risk_percent) && max_risk_percent >= 0 && max_risk_percent <= 100
   }
+  if (form.trigger_type === 'strm_updated') return true
   return false
 })
 const primaryActionReady = computed(() => Boolean(form.actions[0]))
@@ -1354,6 +1385,11 @@ const chooseTrigger = (type) => {
     openTimePicker()
     return
   }
+  if (type === 'strm_updated') {
+    commitTrigger()
+    scheduleValidation()
+    return
+  }
   openConfig('trigger')
 }
 
@@ -1572,7 +1608,10 @@ const confirmTimePicker = (payload) => {
   }
   timePickerVisible.value = false
   // 每天定时是直接经时间选择器确认的（无配置弹窗），此处即提交
-  if (!configVisible.value) commitTrigger()
+  if (!configVisible.value) {
+    commitTrigger()
+    scheduleValidation()
+  }
 }
 
 // 取消时间选择：若是“每天定时”的直接选择（未经配置弹窗），放弃则还原触发器
@@ -1631,13 +1670,13 @@ const isEmbyScopedAction = action => ['emby_refresh', 'emby_complete_media_info'
 const normalizeEmbyScopedAction = (action) => {
   if (!isEmbyScopedAction(action)) return
   if (!findEmbyConfig(action.params.emby_id)) action.params.emby_id = defaultEmbyConfig()?.id || ''
-  action.params.mode = action.params.mode === 'library' ? 'library' : 'global'
-  if (action.params.mode !== 'library') {
+  action.params.library_id = String(action.params.library_id || '').trim()
+  action.params.mode = action.params.library_id ? 'library' : 'global'
+  if (!action.params.library_id) {
     action.params.library_id = ''
     action.params.library_name = ''
     return
   }
-  action.params.library_id = String(action.params.library_id || '').trim()
   action.params.library_name = findEmbyLibraryName(action.params.library_id, action.params.emby_id) || String(action.params.library_name || '').trim()
 }
 
@@ -1681,32 +1720,23 @@ const onEmbyConfigChange = (action, embyId) => {
   action.params.emby_id = String(embyId || '')
   action.params.library_id = ''
   action.params.library_name = ''
+  action.params.mode = 'global'
   embyLibrariesRequestSeq += 1
   embyLibrariesLoading.value = false
   embyLibraries.value = []
   embyLibrariesLoaded.value = false
   embyLibrariesConfigID.value = ''
-  if (action.params.mode === 'library') void ensureEmbyLibrariesLoaded()
-}
-
-const onEmbyRefreshModeChange = (action, mode) => {
-  if (!isEmbyScopedAction(action)) return
-  action.params.mode = mode === 'library' ? 'library' : 'global'
-  if (action.params.mode === 'library') {
-    void ensureEmbyLibrariesLoaded()
-  } else {
-    action.params.library_id = ''
-    action.params.library_name = ''
-  }
+  void ensureEmbyLibrariesLoaded()
 }
 
 const onEmbyLibraryChange = (action, libraryId) => {
   if (!isEmbyScopedAction(action)) return
-  action.params.library_id = String(libraryId || '')
+  action.params.library_id = String(libraryId || '').trim()
+  action.params.mode = action.params.library_id ? 'library' : 'global'
   action.params.library_name = findEmbyLibraryName(action.params.library_id, action.params.emby_id)
 }
 
-const isFnosAction = action => ['fnos_scan', 'fnos_refresh_metadata'].includes(action?.type)
+const isFnosAction = action => ['fnos_scan', 'fnos_refresh_metadata', 'fnos_complete_media_info'].includes(action?.type)
 
 const ensureFnosLibrariesLoaded = async (force = false) => {
   if (!options.value.fnos_management_ready || fnosLibrariesLoading.value || (fnosLibrariesLoaded.value && !force)) return
@@ -1724,6 +1754,10 @@ const ensureFnosLibrariesLoaded = async (force = false) => {
 const onFnosLibraryChange = (action, libraryId) => {
   if (!isFnosAction(action)) return
   action.params.library_id = String(libraryId || '')
+  if (!action.params.library_id) {
+    action.params.library_name = '全部媒体库'
+    return
+  }
   action.params.library_name = fnosLibraries.value.find(item => String(item.id) === action.params.library_id)?.name || String(action.params.library_name || '')
 }
 
@@ -1798,7 +1832,7 @@ const runRealtimeValidation = async () => {
   const seq = ++validationSeq
   try {
     const payload = buildPayload()
-    const response = await validateAutomationRule(payload.actions)
+    const response = await validateAutomationRule(payload.actions, payload.trigger_type, payload.trigger_config)
     if (seq !== validationSeq) return
     applyValidationResult(response)
   } catch (error) {
@@ -1829,7 +1863,7 @@ const saveRule = async () => {
   saving.value = true
   try {
     const payload = buildPayload()
-    const validateRes = await validateAutomationRule(payload.actions)
+    const validateRes = await validateAutomationRule(payload.actions, payload.trigger_type, payload.trigger_config)
     applyValidationResult(validateRes)
     if (validateRes?.ok === false) {
       toast.error('当前联动不可保存，请检查联动条件')
@@ -1902,17 +1936,14 @@ const embyDisplayLabel = (action) => {
   return config?.name || '未选择 Emby/Jellyfin'
 }
 
-const embyRefreshModeLabel = (action) => (
-  action?.params?.mode === 'library' ? '指定媒体库扫描' : '全局媒体库扫描'
-)
-
 const embyRefreshTargetLabel = (action) => {
   const embyName = embyDisplayLabel(action)
-  if (action?.params?.mode === 'library') {
-    const libraryName = findEmbyLibraryName(action?.params?.library_id, action?.params?.emby_id) || String(action?.params?.library_name || '').trim() || '未选择媒体库'
+  const libraryId = String(action?.params?.library_id || '').trim()
+  if (libraryId) {
+    const libraryName = findEmbyLibraryName(libraryId, action?.params?.emby_id) || String(action?.params?.library_name || '').trim() || '未选择媒体库'
     return `${embyName} · ${libraryName}`
   }
-  return embyName
+  return `${embyName} · 全部媒体库`
 }
 
 const findTaskLabel = (type, id) => {
@@ -1942,6 +1973,7 @@ const triggerLabel = (rule) => {
   if (rule.trigger_type === 'organize_completed') {
     return `整理完成：${findTaskLabel('organize', config.task_id)}`
   }
+  if (rule.trigger_type === 'strm_updated') return 'STRM 更新'
   return `每天 ${config.time || '00:00'}`
 }
 
@@ -2083,6 +2115,7 @@ const runSourceLabel = (source) => {
   if (source === 'external_event' || source === 'webhook') return '第三方'
   if (source === 'offline_download') return '离线下载'
   if (source === 'organize_completed') return '整理完成'
+  if (source === 'strm_updated') return 'STRM 更新'
   return '定时'
 }
 

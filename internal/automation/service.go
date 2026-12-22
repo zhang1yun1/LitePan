@@ -22,7 +22,7 @@ type Service struct {
 	runs       domain.AutomationRunRepository
 	apiKeys    *apikey.Service
 	strm       *strm.Service
-	strmScrape *strmscrape.Service
+	strmScrape strmScrapeRunner
 	organize   *mediaorganize.Service
 	emby       *embyproxy.Service
 	fnos       *fnosproxy.Service
@@ -54,6 +54,11 @@ type Options struct {
 	Fnos       *fnosproxy.Service
 	Files      *filesvc.Service
 	Log        *slog.Logger
+}
+
+type strmScrapeRunner interface {
+	RunAsync(context.Context, strmscrape.RunRequest) error
+	GetProgress() strmscrape.Progress
 }
 
 type RuleAction struct {
@@ -109,7 +114,7 @@ type ValidationResult struct {
 type ValidationIssue struct {
 	Level       string `json:"level"`
 	Message     string `json:"message"`
-	ActionIndex int    `json:"action_index,omitempty"`
+	ActionIndex int    `json:"action_index"`
 	ActionType  string `json:"action_type,omitempty"`
 }
 
@@ -123,6 +128,7 @@ type queuedRun struct {
 	ruleID        int64
 	triggerSource string
 	organize      *eventbus.MediaOrganizeCompleted
+	strmUpdated   *eventbus.StrmUpdated
 }
 
 func New(opts Options) *Service {
@@ -130,12 +136,11 @@ func New(opts Options) *Service {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Service{
+	svc := &Service{
 		rules:        opts.Rules,
 		runs:         opts.Runs,
 		apiKeys:      opts.ApiKeys,
 		strm:         opts.Strm,
-		strmScrape:   opts.StrmScrape,
 		organize:     opts.Organize,
 		emby:         opts.Emby,
 		fnos:         opts.Fnos,
@@ -145,6 +150,10 @@ func New(opts Options) *Service {
 		pendingCount: make(map[int64]int),
 		startupReady: true,
 	}
+	if opts.StrmScrape != nil {
+		svc.strmScrape = opts.StrmScrape
+	}
+	return svc
 }
 
 // SetStartupGate 设置开机认证闸门；闸门放行前的自动触发只入队。
@@ -210,11 +219,13 @@ func (s *Service) IsStrmTaskManaged(ctx context.Context, taskID int64) (bool, er
 }
 
 func (s *Service) GetRule(ctx context.Context, id int64) (RuleView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	row, err := s.rules.Get(ctx, id)
 	if err != nil {
 		return RuleView{}, err
 	}
-	return s.toRuleView(row), nil
+	return s.toRuleViewLocked(row), nil
 }
 
 func (s *Service) CreateRule(ctx context.Context, in RuleInput) (RuleView, error) {
@@ -380,6 +391,12 @@ func (s *Service) ListOptions(ctx context.Context) (map[string]any, error) {
 }
 
 func (s *Service) toRuleView(row *domain.AutomationRule) RuleView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.toRuleViewLocked(row)
+}
+
+func (s *Service) toRuleViewLocked(row *domain.AutomationRule) RuleView {
 	view := RuleView{
 		ID:             row.ID,
 		Name:           row.Name,
@@ -394,11 +411,9 @@ func (s *Service) toRuleView(row *domain.AutomationRule) RuleView {
 		CreatedAt:      formatTime(row.CreatedAt),
 		UpdatedAt:      formatTime(row.UpdatedAt),
 	}
-	s.mu.Lock()
 	view.IsRunning = s.runningRuleID == row.ID
 	if step := s.runningStep[row.ID]; step != nil {
 		view.RunningStep = cloneMap(step)
 	}
-	s.mu.Unlock()
 	return view
 }
