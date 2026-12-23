@@ -309,6 +309,7 @@ onBeforeUnmount(() => {
   </AppModal>
   <FolderPickerModal
     :open="pickerOpen"
+    nested
     selectable-account
     :accounts="pickerAccounts"
     :account-id="pickerAccountId"

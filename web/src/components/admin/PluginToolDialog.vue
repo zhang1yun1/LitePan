@@ -300,6 +300,7 @@ async function run() {
 
   <FolderPickerModal
     :open="filePickerOpen"
+    nested
     selectable-account
     :accounts="activeAccounts"
     :account-id="activeFileAccountId"

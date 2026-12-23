@@ -12,6 +12,8 @@ import type { FolderSelection } from "./FolderSelector.vue";
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    // 叠在另一层弹窗上时启用（例如插件界面里的文件选择）。
+    nested?: boolean;
     title?: string;
     confirmText?: string;
     // 是否在左侧显示账号选择面板（跨盘场景）；关闭时使用固定 accountId。
@@ -35,6 +37,7 @@ const props = withDefaults(
     loader?: (accountId: number, parentId: string, opts?: { forceRefresh?: boolean }) => Promise<FileItem[]>;
   }>(),
   {
+    nested: false,
     title: "选择目录",
     confirmText: "选择当前目录",
     selectableAccount: false,
@@ -284,7 +287,7 @@ const selectorLoader = computed(() => {
 </script>
 
 <template>
-  <AppModal :open="open" bare @close="emit('close')">
+  <AppModal :open="open" bare :nested="nested" @close="emit('close')">
     <div class="folder-picker" :class="{ 'folder-picker--accounts': selectableAccount }">
       <button
         v-if="selectableAccount && compactAccounts"
