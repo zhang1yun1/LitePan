@@ -540,7 +540,7 @@ onBeforeUnmount(() => {
         <AppButton variant="primary" :disabled="cleaning || scanning || selectedItems.length === 0" @click="executeCleanup">
           {{ cleaning ? "清理中…" : "立即清理" }}
         </AppButton>
-      
+
     </footer>
   </div>
 </template>
