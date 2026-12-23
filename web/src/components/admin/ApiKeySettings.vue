@@ -117,24 +117,24 @@ const capabilityRows = computed(() =>
         {
           label: "查看账号列表",
           description: "读取当前启用的网盘账号",
-          endpoint: "GET /api/open/accounts",
+          endpoint: "GET /api/open/v1/accounts",
         },
         {
           label: "浏览目录与文件",
           description: "按账号和目录查询文件列表",
-          endpoint: "GET /api/open/files/list",
+          endpoint: "GET /api/open/v1/files/list",
         },
         {
           label: "读取文件详情",
           description: "查询单个文件或目录信息",
-          endpoint: "GET /api/open/files/info",
+          endpoint: "GET /api/open/v1/files/info",
         },
       ]
     : [
         {
           label: "触发自动联动",
           description: "通过 Webhook 事件启动自动化流程",
-          endpoint: "POST /api/open/automation/events",
+          endpoint: "POST /api/open/v1/automation/events",
         },
       ],
 );

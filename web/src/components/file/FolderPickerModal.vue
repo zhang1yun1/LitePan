@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { filesApi } from "@/api/files";
-import type { Account, BrowserFavoriteItem } from "@/api/types";
+import type { Account, BrowserFavoriteItem, FileItem } from "@/api/types";
 import type { Crumb } from "@/stores/browser";
 import AppModal from "@/components/base/AppModal.vue";
 import DriverIcon from "@/components/driver/DriverIcon.vue";
@@ -29,6 +29,10 @@ const props = withDefaults(
     initialSelections?: FolderSelection[];
     initialLocationMode?: "preserve" | "root";
     selectionRestoreMode?: "preserve" | "reset";
+    selectFile?: boolean;
+    fileFilter?: "media" | "";
+    // 供外部界面按账号加载目录；不传时沿用管理员文件 API。
+    loader?: (accountId: number, parentId: string, opts?: { forceRefresh?: boolean }) => Promise<FileItem[]>;
   }>(),
   {
     title: "选择目录",
@@ -46,6 +50,8 @@ const props = withDefaults(
     initialSelections: () => [],
     initialLocationMode: "preserve",
     selectionRestoreMode: "preserve",
+    selectFile: false,
+    fileFilter: "",
   },
 );
 
@@ -59,6 +65,7 @@ const emit = defineEmits<{
     dirs?: string[];
     selections?: FolderSelection[];
   }];
+  "select-file": [payload: { accountId: number; accountName: string; file: FileItem; parentId: string; path: string }];
 }>();
 
 const selAccount = ref<number | null>(props.accountId);
@@ -261,6 +268,19 @@ function onResolve(folder: {
 }) {
   emit("resolve", { ...folder, accountName: accountName.value });
 }
+
+function onSelectFile(payload: { accountId: number; file: FileItem; parentId: string; path: string }) {
+  emit("select-file", { ...payload, accountName: accountName.value });
+}
+
+const selectorLoader = computed(() => {
+  const loader = props.loader;
+  if (!loader) return undefined;
+  return (parentId: string, opts?: { forceRefresh?: boolean }) => {
+    if (selAccount.value == null) return Promise.resolve([]);
+    return loader(selAccount.value, parentId, opts);
+  };
+});
 </script>
 
 <template>
@@ -350,7 +370,7 @@ function onResolve(folder: {
           :account-id="selAccount"
           :title="title"
           :confirm-text="confirmText"
-          :show-close="!selectableAccount || !compactAccounts"
+          :show-close="selectFile || !selectableAccount || !compactAccounts"
           :excluded-folder-ids="excludedFolderIds"
           :allow-create-folder="allowCreateFolder"
           :show-refresh="showRefresh"
@@ -361,8 +381,12 @@ function onResolve(folder: {
           :selected-items="multiSelect ? selectedItems : undefined"
           :favorites="favorites"
           :favorites-loading="favoritesLoading"
+          :select-file="selectFile"
+          :file-filter="fileFilter"
+          :loader="selectorLoader"
           @update:selected-items="selectedItems = $event"
           @resolve="onResolve"
+          @select-file="onSelectFile"
           @cancel="emit('close')"
         />
         <div v-else class="folder-picker__placeholder">请选择左侧账号</div>

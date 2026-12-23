@@ -35,8 +35,6 @@ const props = defineProps<{
   batchMoveFiles: () => void;
   batchCopyFiles: () => void;
   nameAlignFile: (file: FileItem) => void;
-  coverExtractEnabled: boolean;
-  coverExtractFile: (file: FileItem) => void;
   shareSupported: boolean;
   shareManageSupported: boolean;
   createShare: (files: FileItem[]) => void;
@@ -84,8 +82,6 @@ const inline = useFileTableInline({
   batchMoveFiles: () => props.batchMoveFiles(),
   batchCopyFiles: () => props.batchCopyFiles(),
   nameAlignFile: (file) => props.nameAlignFile(file),
-  coverExtractEnabled: toRef(props, "coverExtractEnabled"),
-  coverExtractFile: (file) => props.coverExtractFile(file),
   shareSupported: toRef(props, "shareSupported"),
   shareManageSupported: toRef(props, "shareManageSupported"),
   createShare: (files) => props.createShare(files),

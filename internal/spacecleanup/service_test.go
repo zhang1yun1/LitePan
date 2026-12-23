@@ -321,6 +321,25 @@ func TestScanPlansAreBounded(t *testing.T) {
 	}
 }
 
+func TestSharedToolsFFmpegIsNotScanned(t *testing.T) {
+	dataDir, strmDir := testCleanupDirs(t)
+	ffmpegPath := filepath.Join(dataDir, "tools", "ffmpeg")
+	writeTestFile(t, ffmpegPath, "ffmpeg-binary")
+	writeTestFile(t, filepath.Join(dataDir, "tools", ".ffmpeg-leftover.tmp"), "leftover")
+	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir})
+
+	report := scanCleanupReport(t, service)
+	items := reportItems(report)
+	for _, item := range items {
+		if item.Path != "" && strings.HasPrefix(filepath.Clean(item.Path), filepath.Clean(dataDir)+string(filepath.Separator)) {
+			t.Fatalf("共享 data/tools 不应进入清理项：%+v", item)
+		}
+	}
+	if _, ok := findItemByPath(items, ffmpegPath); ok {
+		t.Fatal("共享 tools/ffmpeg 不应被垃圾清理扫描")
+	}
+}
+
 func testCleanupDirs(t *testing.T) (string, string) {
 	t.Helper()
 	root := t.TempDir()
@@ -379,167 +398,6 @@ func writeTestFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestScanAndCleanCoverExtractTemps(t *testing.T) {
-	dataDir, strmDir := testCleanupDirs(t)
-	coverDir := filepath.Join(dataDir, "coverextract")
-	toolsDir := filepath.Join(dataDir, "tools")
-	for _, dir := range []string{coverDir, toolsDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeTestFile(t, filepath.Join(toolsDir, "ffmpeg"), "binary")
-	writeTestFile(t, filepath.Join(coverDir, "cover-fresh.jpg"), "fresh")
-	ignoredFiles := []string{
-		filepath.Join(toolsDir, "ffmpeg-backup.bin"),
-		filepath.Join(toolsDir, "ffmpeg-static"),
-		filepath.Join(coverDir, "cover-user.png"),
-	}
-	for _, path := range ignoredFiles {
-		writeTestFile(t, path, "keep")
-	}
-	staleJpg := filepath.Join(coverDir, "cover-stale.jpg")
-	staleGz := filepath.Join(toolsDir, "ffmpeg-abc.gz")
-	staleTmp := filepath.Join(toolsDir, "ffmpeg-abc.tmp")
-	writeTestFile(t, staleJpg, "stale")
-	writeTestFile(t, staleGz, "stale")
-	writeTestFile(t, staleTmp, "stale")
-	old := time.Now().Add(-2 * time.Hour)
-	for _, p := range append([]string{staleJpg, staleGz, staleTmp}, ignoredFiles...) {
-		if err := os.Chtimes(p, old, old); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	repo := &strmTaskRepoStub{}
-	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir, StrmTasks: repo})
-	report := scanCleanupReport(t, service)
-	items := reportItems(report)
-
-	if _, ok := findItemByPath(items, filepath.Join(toolsDir, "ffmpeg")); ok {
-		t.Fatal("tools/ffmpeg 正式二进制不应进入清理项")
-	}
-	if _, ok := findItemByPath(items, filepath.Join(coverDir, "cover-fresh.jpg")); ok {
-		t.Fatal("新生成的 cover-*.jpg 不应进入清理项")
-	}
-	for _, path := range ignoredFiles {
-		if _, ok := findItemByPath(items, path); ok {
-			t.Fatalf("不符合精确临时文件规则的文件不应进入清理项：%s", path)
-		}
-	}
-	for _, p := range []string{staleJpg, staleGz, staleTmp} {
-		item, ok := findItemByPath(items, p)
-		if !ok {
-			t.Fatalf("过期残留 %s 应进入清理项", p)
-		}
-		if !item.DefaultSelected || item.Risk != RiskSafe {
-			t.Fatalf("过期残留 %s 应默认可安全清理：%+v", p, item)
-		}
-	}
-
-	var ids []string
-	for _, p := range []string{staleJpg, staleGz, staleTmp} {
-		item, _ := findItemByPath(items, p)
-		ids = append(ids, item.ID)
-	}
-	exec, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: ids})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if exec.CleanedItems != 3 {
-		t.Fatalf("应清理 3 个残留，实际 %d", exec.CleanedItems)
-	}
-	for _, p := range []string{staleJpg, staleGz, staleTmp} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Fatalf("残留文件应已删除：%s", p)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(toolsDir, "ffmpeg")); err != nil {
-		t.Fatalf("正式 ffmpeg 不应被删除：%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(coverDir, "cover-fresh.jpg")); err != nil {
-		t.Fatalf("新文件不应被删除：%v", err)
-	}
-	for _, path := range ignoredFiles {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("非临时文件不应被删除：%s: %v", path, err)
-		}
-	}
-}
-
-func TestCleanupCoverExtractTempRevalidatesExactFilename(t *testing.T) {
-	dataDir, strmDir := testCleanupDirs(t)
-	toolsDir := filepath.Join(dataDir, "tools")
-	path := filepath.Join(toolsDir, "ffmpeg-backup.bin")
-	writeTestFile(t, path, "keep")
-	old := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(path, old, old); err != nil {
-		t.Fatal(err)
-	}
-	service := newCleanupTestService(t, Options{DataDir: dataDir, StrmDir: strmDir})
-	_, err := service.cleanupCoverExtractTemp(planItem{
-		Item:       Item{ID: "invalid", Name: "封面提取残留文件"},
-		TargetPath: path,
-		RootPath:   toolsDir,
-	})
-	if err == nil {
-		t.Fatal("执行清理前必须再次拒绝不符合精确规则的文件")
-	}
-	if _, statErr := os.Stat(path); statErr != nil {
-		t.Fatalf("被拒绝的文件必须保留：%v", statErr)
-	}
-}
-
-func TestScanCleanCoverExtractSession(t *testing.T) {
-	dataDir, strmDir := testCleanupDirs(t)
-	repo := &strmTaskRepoStub{}
-	stats := func() (int, int, int64) { return 2, 5, 42 << 20 }
-	cleared := 0
-	service := newCleanupTestService(t, Options{
-		DataDir:           dataDir,
-		StrmDir:           strmDir,
-		StrmTasks:         repo,
-		CoverExtractStats: func() (int, int, int64) { return stats() },
-		ClearCoverExtract: func() (int, int, int64) {
-			cleared++
-			return stats()
-		},
-	})
-	report := scanCleanupReport(t, service)
-	item, ok := findItemByName(reportItems(report), "视频海报生成内存会话")
-	if !ok {
-		t.Fatal("有会话内容时应列出视频海报生成内存会话")
-	}
-	if item.DefaultSelected || item.Risk != RiskRebuild {
-		t.Fatalf("内存会话应标为会重建且默认不勾选：%+v", item)
-	}
-	if item.MemoryBytes != 42<<20 {
-		t.Fatalf("内存字节统计不符：%d", item.MemoryBytes)
-	}
-	exec, err := service.Cleanup(t.Context(), CleanupRequest{ScanID: report.ScanID, ItemIDs: []string{item.ID}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if exec.CleanedItems != 1 || exec.MemoryFreedBytes != 42<<20 {
-		t.Fatalf("清理结果不符：cleaned=%d memory=%d", exec.CleanedItems, exec.MemoryFreedBytes)
-	}
-	if cleared != 1 {
-		t.Fatalf("应调用一次清理，实际 %d", cleared)
-	}
-
-	service2 := newCleanupTestService(t, Options{
-		DataDir:           dataDir,
-		StrmDir:           strmDir,
-		StrmTasks:         repo,
-		CoverExtractStats: func() (int, int, int64) { return 0, 0, 0 },
-		ClearCoverExtract: func() (int, int, int64) { return 0, 0, 0 },
-	})
-	empty := scanCleanupReport(t, service2)
-	if _, ok := findItemByName(reportItems(empty), "视频海报生成内存会话"); ok {
-		t.Fatal("空会话不应列出")
 	}
 }
 

@@ -58,10 +58,7 @@ const (
 	KeyStrmMetadataParentEnabled   = "strm_metadata_parent_enabled"
 	KeyStrmMetadataSyncMode        = "strm_metadata_sync_mode"
 	KeyStrmTool115TreeEnabled      = "strm_tool_115_tree_enabled"
-	KeyLocalUploadEnabled          = "local_upload_enabled"
 	KeyLocalUploadMappings         = "local_upload_mappings"
-	KeyCoverExtractEnabled         = "cover_extract_enabled"
-	KeyCoverExtractStyle           = "cover_extract_style"
 	KeyQuarkTVEnabled              = "quark_tv_enabled"
 	KeyQuarkTVPlayMode             = "quark_tv_play_mode"
 	KeyQuarkTVClientListMode       = "quark_tv_client_list_mode"
@@ -315,28 +312,9 @@ func defaultSpecs() []Spec {
 			Hidden:  true,
 		},
 		{
-			Key:     KeyLocalUploadEnabled,
-			Type:    TypeBool,
-			Default: "false",
-			Hidden:  true,
-		},
-		{
 			Key:     KeyLocalUploadMappings,
 			Type:    TypeString,
 			Default: "[]",
-			Hidden:  true,
-		},
-		{
-			Key:     KeyCoverExtractEnabled,
-			Type:    TypeBool,
-			Default: "false",
-			Hidden:  true,
-		},
-		{
-			// 海报默认样式（JSON）：shape/height/panel_color/opacity/text_color/packaged
-			Key:     KeyCoverExtractStyle,
-			Type:    TypeString,
-			Default: "",
 			Hidden:  true,
 		},
 		{

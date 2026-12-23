@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { filesApi } from "@/api/files";
+import { fetchStrmSettings } from "@/api/strm";
 import { getApiErrorMessage } from "@/api/client";
 import { toast } from "@/composables/useToast";
 import { FileNameError, validateFileName } from "@/utils/fileName";
@@ -12,7 +13,7 @@ import {
   type FolderSelection, type SelectState,
 } from "@/utils/folderSelection";
 import { naturalSort } from "@/utils/naturalSort";
-import { formatTime } from "@/utils/format";
+import { formatSize, formatTime } from "@/utils/format";
 import BreadcrumbNav from "./BreadcrumbNav.vue";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 import AppButton from "@/components/base/AppButton.vue";
@@ -23,6 +24,18 @@ type FolderLoader = (parentId: string, opts?: { forceRefresh?: boolean }) => Pro
 export type { FolderSelection } from "@/utils/folderSelection";
 
 const ROOT: Crumb = { id: "", name: "根目录" };
+const DEFAULT_MEDIA_EXTENSIONS = "mp4;mkv;avi;mov;wmv;flv;ts;m2ts;mpg;mpeg;webm;m4v;iso;rmvb;mp3;flac;aac;wav;m4a";
+
+function parseMediaExtensions(raw: string): Set<string> {
+  return new Set(raw.split(/[;,\s]+/).map((ext) => ext.trim().toLowerCase().replace(/^\./, "")).filter(Boolean));
+}
+
+const mediaExtensions = ref(parseMediaExtensions(DEFAULT_MEDIA_EXTENSIONS));
+
+function isMediaFile(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 && mediaExtensions.value.has(name.slice(dot + 1).toLowerCase());
+}
 
 const props = withDefaults(
   defineProps<{
@@ -58,6 +71,9 @@ const props = withDefaults(
     // 当前账号收藏夹，用于目录选择器内快速跳转。
     favorites?: BrowserFavoriteItem[];
     favoritesLoading?: boolean;
+    // 文件模式：列表在目录后显示可点击的文件；默认仍只选目录。
+    selectFile?: boolean;
+    fileFilter?: "media" | "";
   }>(),
   {
     accountId: 0,
@@ -77,6 +93,8 @@ const props = withDefaults(
     searchValue: undefined,
     favorites: undefined,
     favoritesLoading: false,
+    selectFile: false,
+    fileFilter: "",
   },
 );
 
@@ -89,6 +107,7 @@ const emit = defineEmits<{
     selections?: FolderSelection[];
   }];
   cancel: [];
+  "select-file": [payload: { accountId: number; file: FileItem; parentId: string; path: string }];
   "update:selectedItems": [items: FolderSelection[]];
   "update:searchValue": [value: string];
 }>();
@@ -96,6 +115,7 @@ const emit = defineEmits<{
 const loading = ref(false);
 const error = ref("");
 const dirs = ref<FileItem[]>([]);
+const files = ref<FileItem[]>([]);
 let loadSeq = 0;
 let navigationSeq = 0;
 const breadcrumb = ref<Crumb[]>([ROOT]);
@@ -287,12 +307,27 @@ function commitSelections(next: FolderSelection[]) {
   selectedMap.value = map;
 }
 
-async function listDirs(parentId: string, opts?: { forceRefresh?: boolean }): Promise<FileItem[]> {
+async function listEntries(parentId: string, opts?: { forceRefresh?: boolean }): Promise<FileItem[]> {
   if (props.loader) {
     return props.loader(parentId, opts);
   }
   const res = await filesApi.list(props.accountId, parentId, opts);
-  return res.items.filter((it) => it.is_dir);
+  return res.items;
+}
+
+async function listDirs(parentId: string, opts?: { forceRefresh?: boolean }): Promise<FileItem[]> {
+  return (await listEntries(parentId, opts)).filter((it) => it.is_dir);
+}
+
+async function syncMediaExtensions() {
+  if (!props.selectFile || props.fileFilter !== "media") return;
+  try {
+    const settings = await fetchStrmSettings();
+    const parsed = parseMediaExtensions(settings.default_extensions);
+    if (parsed.size) mediaExtensions.value = parsed;
+  } catch {
+    // 读取设置失败时保留内置默认媒体扩展名。
+  }
 }
 
 async function resolveInitialBreadcrumb(): Promise<Crumb[]> {
@@ -339,6 +374,7 @@ async function resetAndLoad() {
   filterKeyword.value = "";
   resetCreateState();
   clearSelection();
+  void syncMediaExtensions();
   await load(currentParentId.value);
 }
 
@@ -365,6 +401,28 @@ const sortedDirs = computed(() => {
     return naturalSort(a.name || "", b.name || "") * order;
   });
 });
+
+const sortedFiles = computed(() => {
+  if (!props.selectFile) return [];
+  const kw = filterKeyword.value.trim().toLowerCase();
+  const order = sortOrder.value === "desc" ? -1 : 1;
+  return files.value
+    .filter((file) => props.fileFilter !== "media" || isMediaFile(file.name || ""))
+    .filter((file) => !kw || (file.name || "").toLowerCase().includes(kw))
+    .sort((a, b) => {
+      if (sortKey.value === "modified") {
+        const ta = Date.parse(a.mod_time || "") || 0;
+        const tb = Date.parse(b.mod_time || "") || 0;
+        return (ta - tb) * order;
+      }
+      return naturalSort(a.name || "", b.name || "") * order;
+    });
+});
+
+function chooseFile(file: FileItem) {
+  if (!props.selectFile) return;
+  emit("select-file", { accountId: props.accountId, file, parentId: currentParentId.value, path: currentPath.value });
+}
 
 const visibleSelections = computed(() => sortedDirs.value.map(selectionForDir));
 const selectionStates = computed(() => {
@@ -414,13 +472,15 @@ async function load(parentId: string, opts?: { forceRefresh?: boolean }) {
   loading.value = true;
   error.value = "";
   try {
-    const items = await listDirs(parentId, opts);
+    const items = await listEntries(parentId, opts);
     if (requestSeq !== loadSeq) return false;
-    dirs.value = items;
+    dirs.value = items.filter((it) => it.is_dir);
+    files.value = props.selectFile ? items.filter((it) => !it.is_dir) : [];
     return true;
   } catch (e) {
     if (requestSeq !== loadSeq) return false;
     dirs.value = [];
+    files.value = [];
     error.value = getApiErrorMessage(e, "加载失败");
     return false;
   } finally {
@@ -622,13 +682,13 @@ watch(
         <label
           v-if="showSearch"
           class="folder-selector__search"
-          title="仅筛选当前目录下已加载的文件夹"
+          :title="selectFile ? '仅筛选当前目录下已加载的文件和文件夹' : '仅筛选当前目录下已加载的文件夹'"
         >
           <span class="folder-selector__search-icon"><SvgIcon name="badge-search" :size="16" /></span>
           <input
             v-model.trim="filterKeyword"
             type="search"
-            placeholder="筛选当前目录文件夹"
+            :placeholder="selectFile ? '筛选当前目录文件' : '筛选当前目录文件夹'"
             :disabled="loading"
             maxlength="100"
           />
@@ -708,7 +768,7 @@ watch(
         <div class="folder-selector__directory-panel" :class="{ 'is-shifted': favoriteMenuOpen }">
           <BreadcrumbNav :items="breadcrumb" compact @navigate="goTo" />
           <div v-if="filterKeyword" class="folder-selector__filter-tip">
-            仅筛选当前目录，匹配 {{ sortedDirs.length }} 项
+            仅筛选当前目录，匹配 {{ sortedDirs.length + sortedFiles.length }} 项
           </div>
 
           <div class="file-list folder-selector__list" :class="tableClass">
@@ -780,8 +840,8 @@ watch(
 
               <div v-if="loading" class="folder-state">加载中…</div>
               <div v-else-if="error" class="folder-state error">{{ error }}</div>
-              <div v-else-if="!sortedDirs.length && !showCreateInput" class="folder-state">
-                {{ filterKeyword ? "当前目录没有匹配的文件夹" : "没有子目录" }}
+              <div v-else-if="!sortedDirs.length && !sortedFiles.length && !showCreateInput" class="folder-state">
+                {{ selectFile ? (filterKeyword ? "当前目录没有匹配的文件" : "这个目录没有可选文件") : (filterKeyword ? "当前目录没有匹配的文件夹" : "没有子目录") }}
               </div>
               <template v-else>
                 <div
@@ -823,6 +883,24 @@ watch(
                     <span class="folder-time-cell__compact">{{ formatFolderTimeShort(dir.mod_time) }}</span>
                   </span>
                 </div>
+                <button
+                  v-for="file in sortedFiles"
+                  :key="`file-${file.id}`"
+                  type="button"
+                  class="folder-table-row folder-table-row--file"
+                  :title="`选择 ${file.name}`"
+                  @click="chooseFile(file)"
+                >
+                  <span v-if="multiSelect" class="checkbox-col" aria-hidden="true" />
+                  <span class="folder-name-cell">
+                    <span class="folder-name-icon"><SvgIcon name="badge-file" :size="18" /></span>
+                    <span class="folder-name-text">{{ file.name }}</span>
+                  </span>
+                  <span class="folder-time-cell">
+                    <span class="folder-time-cell__full">{{ formatSize(file.size) }}</span>
+                    <span class="folder-time-cell__compact">{{ formatSize(file.size) }}</span>
+                  </span>
+                </button>
               </template>
             </div>
           </div>
@@ -854,8 +932,10 @@ watch(
         刷新
       </button>
       <div class="folder-selector__spacer" aria-hidden="true" />
+      <span v-if="selectFile" class="folder-selector__hint">点击文件即可选择</span>
       <span v-if="multiSelect && selectedCount" class="folder-selector__count">已选 {{ selectedCount }} 项</span>
       <AppButton
+        v-if="!selectFile"
         variant="primary"
         class="folder-selector__confirm"
         :disabled="loading"
@@ -1234,6 +1314,10 @@ watch(
   color: var(--text-muted);
   font-size: 12px;
 }
+.folder-selector__hint {
+  color: var(--text-muted);
+  font-size: 11px;
+}
 .folder-table-heading {
   min-width: 0;
   height: 100%;
@@ -1319,6 +1403,19 @@ watch(
 }
 .folder-table-row:hover {
   background: var(--surface-sunken);
+}
+.folder-table-row--file {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.folder-table-row--file:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--brand) 35%, transparent);
+  outline-offset: -2px;
 }
 .folder-name-cell {
   min-width: 0;
