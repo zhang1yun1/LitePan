@@ -50,3 +50,20 @@ export function setHostBusy(busy: boolean) {
 export function notifyHostHeight(height: number) {
   window.parent.postMessage({ type: "litepan:resize", height }, "*");
 }
+
+export function notifyHostReady(height: number) {
+  window.parent.postMessage({ type: "litepan:ready", height }, "*");
+}
+
+export interface HostToolResult<T = unknown> {
+  ok: boolean;
+  title?: string;
+  summary?: string;
+  items?: unknown[];
+  notes?: string[];
+  data?: T;
+}
+
+export function requestHostTool<T = unknown>(tool: string, input: Record<string, unknown> = {}): Promise<HostToolResult<T>> {
+  return request<HostToolResult<T>>({ type: "litepan:tool", tool, input });
+}

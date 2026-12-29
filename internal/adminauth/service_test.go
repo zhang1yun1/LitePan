@@ -545,3 +545,21 @@ func TestTemporaryPasswordCannotUseBootstrapRestoreEndpoints(t *testing.T) {
 func stringPointerForTest(value string) *string {
 	return &value
 }
+
+func TestInvalidateConfigCacheLoadsExternalSetting(t *testing.T) {
+	svc, configs, ctx := newBareTestAuth(t)
+	if _, err := svc.SystemConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := configs.Set(ctx, domain.SettingOAuthServerURL, "https://settings.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	svc.InvalidateConfigCache()
+	cfg, err := svc.SystemConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OAuthServerURL != "https://settings.example.test" {
+		t.Fatalf("失效后应读到新设置，得到 %q", cfg.OAuthServerURL)
+	}
+}

@@ -3,13 +3,12 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { addCoverFile, coverAccounts, coverExtractApi, coverFiles, loadCoverAccounts } from "./coverApi";
 import type { CoverFile, CoverFrame, CoverRuntime, CoverStyle } from "./types";
 import { hostConfirm, hostToast, requestHostAPI, requestHostClose } from "./bridge";
-import { clearCoverDraft, loadCoverDraft, saveCoverDraft } from "./persistence";
-import { canvasToJPEG, createCoverPoster, type CoverPosterFocus } from "@/utils/coverPoster";
+import { clearCoverDraft, loadCoverDraft, saveCoverDraft } from "../../../internal/coverdraft/persistence";
+import { canvasToJPEG, createCoverPoster, type CoverPosterFocus } from "./coverPoster";
 import AppButton from "@/components/base/AppButton.vue";
 import AppModal from "@/components/base/AppModal.vue";
 import AccountFolderField from "@/components/admin/AccountFolderField.vue";
 import FolderPickerModal from "@/components/file/FolderPickerModal.vue";
-import ToolCard from "@/components/admin/ToolCard.vue";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 import type { Account, FileItem } from "@/api/types";
 
@@ -60,13 +59,11 @@ async function confirmCover(filename: string) {
   });
 }
 
-const props = withDefaults(defineProps<{ searchQuery?: string }>(), { searchQuery: "" });
 const open = ref(true);
 const loading = ref(false);
 const downloading = ref(false);
 const saving = ref(false);
 const previewing = ref(false);
-const toggleSaving = ref(false);
 const targetPickerOpen = ref(false);
 const addPickerOpen = ref(false);
 const helpOpen = ref(false);
@@ -235,7 +232,6 @@ const targetDisplay = computed(() => {
   const name = accountName.value ? `${accountName.value} ` : "";
   return `${name}${path}`;
 });
-const visible = computed(() => !props.searchQuery.trim() || "视频海报生成封面提取".includes(props.searchQuery.trim()));
 const selectedFrameInfo = computed(() => active.value?.frames.find((frame) => frame.id === selectedFrame.value));
 const activeTitle = computed({
   get: () => active.value ? (titles.value[active.value.id] ?? inferTitle(active.value)) : "",
@@ -446,22 +442,7 @@ async function load() {
   }
 }
 
-async function show() {
-  open.value = true;
-  await load();
-}
 
-async function toggleEnabled() {
-  toggleSaving.value = true;
-  try {
-    runtime.value = await coverExtractApi.setEnabled(!enabled.value);
-    toast.success(runtime.value.enabled ? "已启用视频海报生成，视频右键菜单已开放" : "已停用视频海报生成，视频右键菜单已隐藏");
-  } catch (error) {
-    toast.error(getApiErrorMessage(error, "修改开关失败"));
-  } finally {
-    toggleSaving.value = false;
-  }
-}
 
 async function downloadTool() {
   downloading.value = true;
@@ -924,11 +905,6 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <ToolCard v-if="false" v-show="visible" :enabled="enabled" name="视频海报生成" driver="视频截图· 保存到网盘" logo-src="/logos/CoverExtract.png" logo-alt="视频海报生成" :tags="[{ label: '实验性', variant: 'warn' }]" :stat-value="files.length" stat-label="个待处理视频">
-    适用于 TMDB 未收录的视频（如生活日常、自己拍摄的小文件），可为 MP4 / MKV 格式生成海报。
-    <template #toggle><button class="check-toggle" type="button" :class="{ on: enabled }" :aria-label="enabled ? '停用视频海报生成' : '启用视频海报生成'" :disabled="toggleSaving" @click="toggleEnabled"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg></button></template>
-    <template #actions><AppButton size="sm" @click="show">打开工具</AppButton></template>
-  </ToolCard>
 
   <AppModal :open="open" bare @close="open = false">
     <div class="cover-shell">

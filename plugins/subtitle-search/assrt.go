@@ -233,7 +233,7 @@ func assrtPreferredChineseTitle(title string) string {
 			break
 		}
 	}
-	candidate := strings.Trim(strings.TrimSpace(string(runes[start:end])), " .,_-:：·,，、()（）[]【】")
+	candidate := strings.Trim(strings.TrimSpace(string(runes[start:end])), " .,_-:：·，、()（）[]【】")
 	if utf8.RuneCountInString(candidate) < 2 {
 		return title
 	}

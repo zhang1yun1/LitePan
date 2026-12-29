@@ -59,6 +59,7 @@ type Options struct {
 type strmScrapeRunner interface {
 	RunAsync(context.Context, strmscrape.RunRequest) error
 	GetProgress() strmscrape.Progress
+	Stop()
 }
 
 type RuleAction struct {

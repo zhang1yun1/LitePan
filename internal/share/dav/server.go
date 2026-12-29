@@ -121,6 +121,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticate(w, r) {
 		return
 	}
+	// 文件句柄只提供属性，交给 x/net 执行 COPY 会先删除目标再复制空内容。
+	if r.Method == "COPY" {
+		http.Error(w, "WebDAV COPY 未实现", http.StatusNotImplemented)
+		return
+	}
 	r = r.WithContext(withAccountListCache(r.Context()))
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if s.serveRead(w, r) {
@@ -128,7 +133,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if r.Method == http.MethodPut {
-		r = r.WithContext(contextWithUploadTimes(r.Context(), r.Header))
 		s.servePut(w, r)
 		return
 	}
@@ -155,6 +159,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.useBufferedHandler(r.Method) {
 		brw := newBufferedResponseWriter()
 		s.handler.ServeHTTP(brw, r)
+		if r.Method == http.MethodOptions {
+			brw.Header().Set("Allow", strings.ReplaceAll(brw.Header().Get("Allow"), ", COPY", ""))
+		}
 		if r.Method == "PROPFIND" {
 			normalizePropfindErrorResponse(brw, captured.err)
 			s.storePropfindCache(r, webPath, brw.statusCode, brw.body)
@@ -352,15 +359,11 @@ func (s *Server) serveRead(w http.ResponseWriter, r *http.Request) bool {
 func writeFileHead(w http.ResponseWriter, node *Node) {
 	item := node.Item
 	etag := stableFileETag(item)
-	if item.IsDir {
-		w.Header().Set("Content-Type", "httpd/unix-directory")
-	} else {
-		ctype := mime.TypeByExtension(path.Ext(item.Name))
-		if ctype == "" {
-			ctype = "application/octet-stream"
-		}
-		w.Header().Set("Content-Type", ctype)
+	ctype := mime.TypeByExtension(path.Ext(item.Name))
+	if ctype == "" {
+		ctype = "application/octet-stream"
 	}
+	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("ETag", etag)
 	if item.Size > 0 {

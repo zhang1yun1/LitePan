@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"litepan/internal/core/driverexec"
 	"litepan/internal/domain"
 	"litepan/internal/driver"
 	"litepan/internal/eventbus"
@@ -526,62 +525,4 @@ func (w *crossTransferProgressWriter) Write(p []byte) (int, error) {
 		w.onWrite(int64(n))
 	}
 	return n, err
-}
-
-func (m *Manager) deleteUploadedFile(ctx context.Context, st *taskState) error {
-	if st.Result == nil {
-		return nil
-	}
-	raw, _ := st.Result["file_id"].(string)
-	if raw == "" {
-		return nil
-	}
-	if err := m.exec.Check(ctx, st.AccountID); err != nil {
-		return err
-	}
-	err := m.exec.Run(ctx, st.AccountID, func(drv driver.Driver) error {
-		deleter, err := driverexec.Require[driver.Deleter](drv)
-		if err != nil {
-			return err
-		}
-		return deleter.DeleteFiles(ctx, []string{raw})
-	})
-	if err != nil {
-		return err
-	}
-	m.publishUploadedFileDeleted(st, raw)
-	return nil
-}
-
-// deleteUploadedFiles 批量删除已上传的网盘文件（一次请求，驱动支持批量删除）。
-func (m *Manager) deleteUploadedFiles(ctx context.Context, accountID int64, fileIDs []string) error {
-	if len(fileIDs) == 0 {
-		return nil
-	}
-	if err := m.exec.Check(ctx, accountID); err != nil {
-		return err
-	}
-	return m.exec.Run(ctx, accountID, func(drv driver.Driver) error {
-		deleter, err := driverexec.Require[driver.Deleter](drv)
-		if err != nil {
-			return err
-		}
-		return deleter.DeleteFiles(ctx, fileIDs)
-	})
-}
-
-func (m *Manager) publishUploadedFileDeleted(st *taskState, fileID string) {
-	if m.bus == nil {
-		return
-	}
-	parentID, _ := st.Result["parent_id"].(string)
-	if parentID == "" {
-		parentID = st.TargetPath
-	}
-	m.bus.Publish(context.Background(), eventbus.FileMutated{
-		AccountID: st.AccountID,
-		Op:        "delete",
-		ParentID:  parentID,
-		FileIDs:   []string{fileID},
-	})
 }

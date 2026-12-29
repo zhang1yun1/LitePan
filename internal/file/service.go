@@ -310,6 +310,14 @@ func (s *Service) infoFromDriver(ctx context.Context, accountID int64, fileID st
 }
 
 func (s *Service) DeleteFiles(ctx context.Context, accountID int64, fileIDs []string, parentID string) error {
+	return s.deleteFiles(ctx, accountID, fileIDs, parentID, false)
+}
+
+func (s *Service) RetryTrashFiles(ctx context.Context, accountID int64, fileIDs []string, parentID string) error {
+	return s.deleteFiles(ctx, accountID, fileIDs, parentID, true)
+}
+
+func (s *Service) deleteFiles(ctx context.Context, accountID int64, fileIDs []string, parentID string, trashOnly bool) error {
 	parentID = cache.NormalizeDirParentID(parentID)
 	if err := s.exec.Check(ctx, accountID); err != nil {
 		return err
@@ -319,17 +327,19 @@ func (s *Service) DeleteFiles(ctx context.Context, accountID int64, fileIDs []st
 		if !ok {
 			return domain.Errf(domain.CodeNotImplement)
 		}
+		if trashOnly {
+			if trash, ok := deleter.(driver.TrashDeleter); !ok || !trash.DeletesToTrash() {
+				return domain.Errorf(domain.CodeValidation, "无法确认当前删除模式为移入回收站，已停止重试")
+			}
+		}
 		return deleter.DeleteFiles(ctx, fileIDs)
 	})
+	s.finishBatchMutation(ctx, eventbus.FileMutated{AccountID: accountID, Op: "delete", ParentID: parentID, FileIDs: fileIDs}, err)
 	if err != nil {
 		s.log.Warn("删除文件失败", "account_id", accountID, "count", len(fileIDs), "err", err)
 		return err
 	}
-	if s.cache != nil && parentID != "" {
-		cache.InvalidateDirKeys(s.cache, accountID, parentID)
-	}
 	s.log.Debug("删除文件成功", "account_id", accountID, "count", len(fileIDs), "parent_id", parentID)
-	s.publishMutation(ctx, eventbus.FileMutated{AccountID: accountID, Op: "delete", ParentID: parentID, FileIDs: fileIDs})
 	return nil
 }
 
@@ -356,18 +366,18 @@ func (s *Service) moveFiles(ctx context.Context, accountID int64, fileIDs []stri
 		}
 		return mover.MoveFiles(ctx, fileIDs, targetParentID, sourceParentID)
 	})
-	if err != nil {
-		s.log.Warn("移动文件失败", "account_id", accountID, "count", len(fileIDs), "err", err)
-		return false, err
-	}
-	s.log.Debug("移动文件成功", "account_id", accountID, "count", len(fileIDs), "source", sourceParentID, "target", targetParentID)
-	s.publishMutation(ctx, eventbus.FileMutated{
+	s.finishBatchMutation(ctx, eventbus.FileMutated{
 		AccountID:   accountID,
 		Op:          "move",
 		ParentID:    targetParentID,
 		OldParentID: sourceParentID,
 		FileIDs:     fileIDs,
-	})
+	}, err)
+	if err != nil {
+		s.log.Warn("移动文件失败", "account_id", accountID, "count", len(fileIDs), "err", err)
+		return false, err
+	}
+	s.log.Debug("移动文件成功", "account_id", accountID, "count", len(fileIDs), "source", sourceParentID, "target", targetParentID)
 	return named, nil
 }
 
@@ -383,12 +393,12 @@ func (s *Service) CopyFiles(ctx context.Context, accountID int64, fileIDs []stri
 		}
 		return copier.CopyFiles(ctx, fileIDs, targetParentID)
 	})
+	s.finishBatchMutation(ctx, eventbus.FileMutated{AccountID: accountID, Op: "copy", ParentID: targetParentID}, err)
 	if err != nil {
 		s.log.Warn("复制文件失败", "account_id", accountID, "count", len(fileIDs), "err", err)
 		return err
 	}
 	s.log.Debug("复制文件成功", "account_id", accountID, "count", len(fileIDs), "target", targetParentID)
-	s.publishMutation(ctx, eventbus.FileMutated{AccountID: accountID, Op: "copy", ParentID: targetParentID})
 	return nil
 }
 
@@ -449,10 +459,26 @@ func (s *Service) CreateFolder(ctx context.Context, accountID int64, parentID, n
 	return item, nil
 }
 
+// ErrUploadConflict 表示 fail 策略下目标目录已有同名文件。
+var ErrUploadConflict = errors.New("同名文件已存在")
+
 // UploadLocal 从服务器本地临时文件上传到网盘；成功后同步失效父目录缓存并发布 FileMutated。
 func (s *Service) UploadLocal(ctx context.Context, accountID int64, req driver.LocalUploadRequest) (*driver.LocalUploadResult, error) {
 	if err := s.exec.Check(ctx, accountID); err != nil {
 		return nil, err
+	}
+	if strings.EqualFold(strings.TrimSpace(req.ConflictPolicy), "fail") {
+		items, err := s.List(ctx, accountID, req.ParentID, true)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			if strings.EqualFold(item.Name, req.FileName) {
+				return nil, ErrUploadConflict
+			}
+		}
+		// fail 语义已经在这里完成；驱动只负责写入，不再收到它不认识的策略值。
+		req.ConflictPolicy = "overwrite"
 	}
 	var result *driver.LocalUploadResult
 	err := s.exec.Run(ctx, accountID, func(drv driver.Driver) error {
@@ -527,6 +553,15 @@ func (s *Service) DirCacheTTL(ctx context.Context, accountID int64) time.Duratio
 }
 
 // 先同步失效再发事件，避免写后重列命中旧缓存。
+func (s *Service) finishBatchMutation(ctx context.Context, e eventbus.FileMutated, err error) {
+	if err != nil {
+		// 驱动可能在中途失败。只失效缓存，不发布整批成功事件。
+		cache.ApplyMutation(s.cache, e)
+		return
+	}
+	s.publishMutation(ctx, e)
+}
+
 func (s *Service) publishMutation(ctx context.Context, e eventbus.FileMutated) {
 	e.ParentID = cache.NormalizeDirParentID(e.ParentID)
 	e.OldParentID = cache.NormalizeDirParentID(e.OldParentID)
@@ -546,6 +581,9 @@ func (s *Service) dirTTL(ctx context.Context, accountID int64) time.Duration {
 	}
 	if s.accounts != nil {
 		if acc, err := s.accounts.Get(ctx, accountID); err == nil && acc != nil {
+			if info, ok := driver.Lookup(acc.DriverType); ok && info.DirCacheDisabled {
+				return 0
+			}
 			if minutes, ok := parseCacheTTLMinutes(acc.Config); ok {
 				if minutes <= 0 {
 					return 0

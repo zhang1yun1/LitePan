@@ -232,37 +232,33 @@ func shouldTouchLastUsed(lastUsed, now time.Time) bool {
 	return lastUsed.IsZero() || !lastUsed.UTC().Truncate(time.Minute).Equal(now.UTC().Truncate(time.Minute))
 }
 
-func (s *Service) validateType(ctx context.Context, raw, keyType string) (*domain.ApiKey, error) {
+func (s *Service) validateType(ctx context.Context, raw, keyType string) error {
 	if s == nil || s.repo == nil {
-		return nil, domain.Errf(domain.CodeInternal)
-	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, domain.Errorf(domain.CodeAdminAuthRequired, "缺少 API Key")
+		return domain.Errf(domain.CodeInternal)
 	}
 	row, err := s.repo.GetByHash(ctx, Hash(raw))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if row.Status != domain.ApiKeyStatusActive {
-		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 已禁用")
+		return domain.Errorf(domain.CodePermissionDenied, "API Key 已禁用")
 	}
 	now := time.Now().UTC()
 	if !row.ExpiresAt.IsZero() && !row.ExpiresAt.After(now) {
-		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 已过期")
+		return domain.Errorf(domain.CodePermissionDenied, "API Key 已过期")
 	}
 	if row.KeyType != keyType {
-		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 权限不足")
+		return domain.Errorf(domain.CodePermissionDenied, "API Key 权限不足")
 	}
 	if shouldTouchLastUsed(row.LastUsedAt, now) {
 		_ = s.repo.TouchLastUsed(ctx, row.ID, now)
 	}
-	return row, nil
+	return nil
 }
 
-func (s *Service) ValidateTask(ctx context.Context, raw string) (*domain.ApiKey, error) {
+func (s *Service) ValidateTask(ctx context.Context, raw string) error {
 	if !strings.HasPrefix(strings.TrimSpace(raw), PrefixAPI) {
-		return nil, domain.Errorf(domain.CodePermissionDenied, "API Key 类型不支持")
+		return domain.Errorf(domain.CodePermissionDenied, "API Key 类型不支持")
 	}
 	return s.validateType(ctx, raw, domain.ApiKeyTypeTask)
 }
@@ -271,7 +267,7 @@ func (s *Service) ValidateReadonly(ctx context.Context, raw string) error {
 	if !strings.HasPrefix(strings.TrimSpace(raw), PrefixAPI) {
 		return domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的 API Key")
 	}
-	_, err := s.validateType(ctx, raw, domain.ApiKeyTypeReadonly)
+	err := s.validateType(ctx, raw, domain.ApiKeyTypeReadonly)
 	if ae, ok := domain.AsAppError(err); ok && ae.Code == domain.CodeNotFound {
 		return domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的 API Key")
 	}

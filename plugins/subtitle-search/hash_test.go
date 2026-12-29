@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/md5"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -42,7 +41,7 @@ func testSubtitleRangeServer(t *testing.T, file []byte) *httptest.Server {
 	}))
 }
 
-func TestComputeShooterHashAndThunderCID(t *testing.T) {
+func TestComputeThunderCID(t *testing.T) {
 	file := make([]byte, 100000)
 	for index := range file {
 		file[index] = byte(index * 31)
@@ -52,21 +51,7 @@ func TestComputeShooterHashAndThunderCID(t *testing.T) {
 	env := pluginEnv{baseURL: server.URL, token: "test-token", httpClient: server.Client()}
 	ctx := context.Background()
 
-	got, err := computeShooterHash(ctx, env, 7, "video-1", int64(len(file)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	offsets := []int{4096, len(file) / 3 * 2, len(file) / 3, len(file) - 8192}
-	var parts []string
-	for _, offset := range offsets {
-		sum := md5.Sum(file[offset : offset+4096])
-		parts = append(parts, hex.EncodeToString(sum[:]))
-	}
-	if want := strings.Join(parts, ";"); got != want {
-		t.Fatalf("射手哈希不一致\n got=%s\nwant=%s", got, want)
-	}
-
-	got, err = computeThunderCID(ctx, env, 7, "video-1", int64(len(file)))
+	got, err := computeThunderCID(ctx, env, 7, "video-1", int64(len(file)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,18 +71,12 @@ func TestHashRejectsMissingRangeSupport(t *testing.T) {
 	}))
 	defer server.Close()
 	env := pluginEnv{baseURL: server.URL, token: "test-token", httpClient: server.Client()}
-	if _, err := computeShooterHash(context.Background(), env, 1, "x", 100000); err == nil {
-		t.Fatal("Range 被忽略时应失败，不能退化为整文件读取")
-	}
 	if _, err := computeThunderCID(context.Background(), env, 1, "x", 100000); err == nil {
 		t.Fatal("Range 被忽略时应失败")
 	}
 }
 
 func TestHashSamplingRejectsSmallFiles(t *testing.T) {
-	if _, err := shooterRanges(0xf000 - 1); err == nil {
-		t.Fatal("过小文件不应采样射手哈希")
-	}
 	if _, err := thunderRanges(0xf000 - 1); err == nil {
 		t.Fatal("过小文件不应采样迅雷 CID")
 	}

@@ -181,12 +181,29 @@ func (s *Service) deleteTargets(ctx context.Context, task *domain.StrmTask, targ
 		}
 		groups[target.ParentID] = append(groups[target.ParentID], target.RemoteID)
 	}
-	for _, parent := range parents {
-		if err := validate(); err != nil {
-			return err
-		}
-		if err := s.files.DeleteFiles(ctx, task.AccountID, groups[parent], parent); err != nil {
-			return err
+	for i, parent := range parents {
+		remove := s.files.DeleteFiles
+		for retries := 0; ; retries++ {
+			if err := validate(); err != nil {
+				return fmt.Errorf("已完成 %d/%d 组，第 %d 组停止发送：%w", i, len(parents), i+1, err)
+			}
+			err := remove(ctx, task.AccountID, groups[parent], parent)
+			if err == nil {
+				break
+			}
+			ae, ok := domain.AsAppError(err)
+			if !ok || ae.Code != domain.CodeTrashBusy || retries == 3 {
+				return fmt.Errorf("已完成 %d/%d 组，第 %d 组结果未确认（已重试 %d 次），后续 %d 组未发送：%w",
+					i, len(parents), i+1, retries, len(parents)-i-1, err)
+			}
+			delay := time.Second << retries
+			s.log.Info("STRM 删除组繁忙，等待重试", "task_id", task.ID, "group", i+1, "groups", len(parents), "retry", retries+1, "delay", delay)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			remove = s.files.RetryTrashFiles
 		}
 	}
 	return nil

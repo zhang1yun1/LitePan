@@ -35,9 +35,10 @@ func cssBracesBalanced(css string) bool {
 	for i := 0; i < len(css); i++ {
 		c := css[i]
 		if quote != 0 {
-			if c == '\\' {
+			switch c {
+			case '\\':
 				i++
-			} else if c == quote {
+			case quote:
 				quote = 0
 			}
 			continue

@@ -50,3 +50,7 @@ export function setHostBusy(busy: boolean) {
 export function notifyHostHeight(height: number) {
   window.parent.postMessage({ type: "litepan:resize", height }, "*");
 }
+
+export function notifyHostReady(height: number) {
+  window.parent.postMessage({ type: "litepan:ready", height }, "*");
+}

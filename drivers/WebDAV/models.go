@@ -32,6 +32,8 @@ func mapError(err error) error {
 		return domain.Errorf(domain.CodePermissionDenied, "WebDAV 权限不足：%s", msg)
 	case gowebdav.IsErrNotFound(err):
 		return domain.Errf(domain.CodeNotFound)
+	case gowebdav.IsErrCode(err, 412):
+		return domain.Errorf(domain.CodeValidation, "WebDAV 目标已存在同名条目")
 	case gowebdav.IsErrCode(err, 429):
 		return domain.Errorf(domain.CodeRateLimited, "WebDAV 限流：%s", msg)
 	default:

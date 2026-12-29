@@ -35,6 +35,18 @@ func (s *Service) SetLogger(log *slog.Logger) {
 	s.log = log
 }
 
+// Reload 在其它入口直接写配置仓储后刷新内存快照。
+func (s *Service) Reload(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all, err := s.repo.All(ctx)
+	if err != nil {
+		return err
+	}
+	s.vals = all
+	return nil
+}
+
 // New 构造服务并加载一次 DB 覆盖值。
 func New(ctx context.Context, repo domain.ConfigRepository) (*Service, error) {
 	specs := defaultSpecs()

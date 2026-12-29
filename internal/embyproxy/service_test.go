@@ -12,11 +12,29 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"litepan/internal/domain"
 	"litepan/internal/playback"
 	"litepan/internal/settings"
 	"litepan/internal/store"
 	"litepan/internal/strm"
 )
+
+func TestOptionalURLAndSavedConfigValidation(t *testing.T) {
+	in := UpdateRequest{Name: "媒体库", APIKey: "key", Port: "8097"}
+	if cfg, err := ConfigFromUpdate(in); err != nil || cfg.EmbyURL != "" {
+		t.Fatalf("空地址归一化：%+v，%v", cfg, err)
+	}
+	svc := testEmbyProxyService(t, "http://example.test")
+	_, err := svc.Replace(t.Context(), true, []UpdateRequest{in})
+	if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeValidation {
+		t.Fatalf("保存缺地址的配置应报校验错误：%v", err)
+	}
+	in.EmbyURL = "not-a-url"
+	_, err = ConfigFromUpdate(in)
+	if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeValidation {
+		t.Fatalf("地址格式错误应报校验错误：%v", err)
+	}
+}
 
 func TestUpdateRequestAcceptsNumericPort(t *testing.T) {
 	var in UpdateRequest
@@ -524,87 +542,5 @@ func TestEmbyForKodiDoubleSlashStreamPathRedirects(t *testing.T) {
 		if gotAccountID != 12 || gotFileID != fileID {
 			t.Fatalf("%q 播放参数错误：account=%d file=%q", requestPath, gotAccountID, gotFileID)
 		}
-	}
-}
-
-func TestEmbyConnectExchangeBlockedByDefault(t *testing.T) {
-	var upstreamHits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamHits.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer upstream.Close()
-
-	svc := testEmbyProxyService(t, upstream.URL)
-	req := httptest.NewRequest(http.MethodPost, "http://litepan.test:8097/Connect/Exchange?format=json", strings.NewReader(`{}`))
-	rec := httptest.NewRecorder()
-	svc.handle(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("默认应阻断 Connect/Exchange，状态码=%d，响应=%s", rec.Code, rec.Body.String())
-	}
-	if upstreamHits.Load() != 0 {
-		t.Fatalf("被阻断的请求不应到达上游，hits=%d", upstreamHits.Load())
-	}
-	for _, requestPath := range []string{
-		"/emby/%2e%2e/Connect/Exchange",
-		"/emby/%252e%252e/Connect/%2545xchange",
-	} {
-		req := httptest.NewRequest(http.MethodPost, "http://litepan.test:8097"+requestPath, strings.NewReader(`{}`))
-		rec := httptest.NewRecorder()
-		svc.handle(rec, req)
-		if rec.Code != http.StatusForbidden || upstreamHits.Load() != 0 {
-			t.Fatalf("编码路径 %q 不能绕过 Connect/Exchange 阻断：状态 %d，上游 %d", requestPath, rec.Code, upstreamHits.Load())
-		}
-	}
-}
-
-func TestEmbyConnectExchangeCanBeAllowedExplicitly(t *testing.T) {
-	var upstreamHits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamHits.Add(1)
-		_, _ = io.WriteString(w, "exchange-ok")
-	}))
-	defer upstream.Close()
-
-	svc := testEmbyProxyService(t, upstream.URL)
-	raw := fmt.Sprintf(`[{"id":"default","name":"Emby","emby_url":%q,"api_key":"test-key","proxy_port":"8097","allow_connect_exchange":true}]`, upstream.URL)
-	if err := svc.settings.Update(context.Background(), map[string]string{
-		settings.KeyEmbyProxyInstances: raw,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "http://litepan.test:8097/Connect/Exchange?format=json", strings.NewReader(`{}`))
-	rec := httptest.NewRecorder()
-	svc.handle(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("显式允许后应转发，状态码=%d，响应=%s", rec.Code, rec.Body.String())
-	}
-	if upstreamHits.Load() != 1 {
-		t.Fatalf("应向上游转发一次，hits=%d", upstreamHits.Load())
-	}
-	if got := svc.configsFromSettings()[0].AllowConnectExchange; !got {
-		t.Fatal("配置中的 allow_connect_exchange 未读回")
-	}
-}
-
-func TestReplaceConfigsPersistsAllowConnectExchange(t *testing.T) {
-	svc := testEmbyProxyService(t, "http://emby.test:8096")
-	state, err := svc.Replace(context.Background(), false, []UpdateRequest{
-		{Name: "Emby", EmbyURL: "http://emby.test:8096", APIKey: "test-key", Port: "18097", AllowConnectExchange: true},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(state.Items) != 1 || !state.Items[0].AllowConnectExchange {
-		t.Fatalf("保存结果未保留 allow_connect_exchange: %#v", state.Items)
-	}
-	cfg, err := svc.resolveConfig(state.Items[0].ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.AllowConnectExchange {
-		t.Fatal("从设置重新读取后 allow_connect_exchange 丢失")
 	}
 }

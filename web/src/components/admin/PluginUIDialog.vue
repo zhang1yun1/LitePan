@@ -14,7 +14,7 @@ const props = defineProps<{
   plugin: InstalledPlugin | null;
   tool: PluginTool | null;
 }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; ready: [] }>();
 
 const accountsStore = useAccountsStore();
 const pickerOpen = ref(false);
@@ -29,7 +29,7 @@ const frame = ref<HTMLIFrameElement | null>(null);
 const token = ref("");
 const frameHeight = ref(360);
 const iframeLoaded = ref(false);
-const loadingSession = ref(false);
+const uiReady = ref(false);
 const loadError = ref("");
 const busy = ref(false);
 
@@ -37,6 +37,18 @@ let prepareSeq = 0;
 let tokenForSession = "";
 
 const dialogTitle = computed(() => props.plugin?.name || "插件界面");
+const dialogSize = computed<"sm" | "md" | "lg" | "xl">(() => {
+  const size = props.plugin?.ui_size;
+  return size === "sm" || size === "md" || size === "lg" || size === "xl" ? size : "lg";
+});
+const dialogPending = computed(() => !loadError.value && (!token.value || !iframeLoaded.value || !uiReady.value));
+watch(
+  () => [props.open, dialogPending.value] as const,
+  ([open, pending]) => {
+    if (open && !pending) emit("ready");
+  },
+  { immediate: true },
+);
 const frameSrc = computed(() => {
   const plugin = props.plugin;
   if (!token.value || !plugin?.id || !plugin.ui) return "";
@@ -55,7 +67,6 @@ async function prepareSession() {
     return;
   }
   const seq = ++prepareSeq;
-  loadingSession.value = true;
   try {
     const session = await pluginsApi.uiSession(plugin.id);
     if (seq !== prepareSeq || !props.open) return;
@@ -64,8 +75,6 @@ async function prepareSession() {
   } catch (error) {
     if (seq !== prepareSeq) return;
     loadError.value = getApiErrorMessage(error, "打开插件界面失败");
-  } finally {
-    if (seq === prepareSeq) loadingSession.value = false;
   }
 }
 
@@ -80,7 +89,7 @@ function reply(id: unknown, ok: boolean, data?: unknown, error?: string) {
   const payload: Record<string, unknown> = { type: "litepan:reply", id, ok };
   if (ok) payload.data = data;
   else payload.error = error || "请求失败";
-  target.postMessage(payload, "*");
+  target.postMessage(payload, window.location.origin);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -186,8 +195,24 @@ async function handleConfirmRequest(message: Record<string, unknown>) {
   reply(message.id, true, accepted);
 }
 
+async function handleContextRequest(message: Record<string, unknown>) {
+  const id = message.id;
+  try {
+    await accountsStore.loadAccounts();
+    const virtualAccounts = accountsStore.accounts.filter((account) => account.driver_type === "virtual");
+    reply(id, true, {
+      virtual_media: {
+        active_accounts: virtualAccounts.filter((account) => account.is_active).length,
+        total_accounts: virtualAccounts.length,
+      },
+    });
+  } catch (error) {
+    reply(id, false, undefined, error instanceof Error ? error.message : "读取插件上下文失败");
+  }
+}
+
 function onWindowMessage(event: MessageEvent) {
-  if (!props.open || !frame.value || event.source !== frame.value.contentWindow) return;
+  if (!props.open || !frame.value || event.source !== frame.value.contentWindow || event.origin !== window.location.origin) return;
   if (!isRecord(event.data) || typeof event.data.type !== "string") return;
   const message = event.data;
   switch (message.type) {
@@ -199,6 +224,9 @@ function onWindowMessage(event: MessageEvent) {
       break;
     case "litepan:confirm":
       void handleConfirmRequest(message);
+      break;
+    case "litepan:context":
+      void handleContextRequest(message);
       break;
     case "litepan:pick-file":
       void handlePickFileRequest(message);
@@ -220,6 +248,14 @@ function onWindowMessage(event: MessageEvent) {
       }
       break;
     }
+    case "litepan:ready": {
+      const height = Number(message.height);
+      if (Number.isFinite(height)) {
+        frameHeight.value = Math.max(120, Math.min(6000, Math.ceil(height)));
+      }
+      uiReady.value = true;
+      break;
+    }
     case "litepan:close":
       closeDialog();
       break;
@@ -234,7 +270,7 @@ function onFrameLoad() {
 function sendViewport() {
   frame.value?.contentWindow?.postMessage(
     { type: "litepan:viewport", width: window.innerWidth, height: window.innerHeight },
-    "*",
+    window.location.origin,
   );
 }
 
@@ -246,7 +282,7 @@ watch(
     token.value = "";
     loadError.value = "";
     iframeLoaded.value = false;
-    loadingSession.value = false;
+    uiReady.value = false;
     busy.value = false;
     frameHeight.value = 360;
     pickerSeq++;
@@ -268,11 +304,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Teleport v-if="plugin?.ui_bare" to="body">
-    <div v-if="open" class="plugin-ui-fullscreen">
+  <Teleport v-if="plugin?.ui_bare && !loadError" to="body">
+    <div v-if="open" class="plugin-ui-fullscreen" :class="{ 'plugin-ui-fullscreen--pending': dialogPending }" :inert="dialogPending">
       <div class="plugin-ui-dialog plugin-ui-dialog--fullscreen">
-        <div v-if="loadError" class="plugin-ui-dialog__state">{{ loadError }}</div>
-        <div v-else-if="!token" class="plugin-ui-dialog__state">正在打开插件界面…</div>
         <iframe
           v-if="token"
           ref="frame"
@@ -282,16 +316,12 @@ onBeforeUnmount(() => {
           sandbox="allow-scripts allow-same-origin"
           @load="onFrameLoad"
         />
-        <div v-if="token && !iframeLoaded" class="plugin-ui-dialog__state plugin-ui-dialog__state--overlay">
-          {{ loadingSession ? "正在打开插件界面…" : "正在加载插件界面…" }}
-        </div>
       </div>
     </div>
   </Teleport>
-  <AppModal v-else :open="open" :title="dialogTitle" size="lg" body-flush @close="closeDialog">
+  <AppModal v-else :open="open" :title="dialogTitle" :size="dialogSize" :pending="dialogPending" head-plain :head-close-only="Boolean(plugin?.ui_hide_title)" body-flush @close="closeDialog">
     <div class="plugin-ui-dialog">
       <div v-if="loadError" class="plugin-ui-dialog__state">{{ loadError }}</div>
-      <div v-else-if="!token" class="plugin-ui-dialog__state">正在打开插件界面…</div>
       <iframe
         v-if="token"
         ref="frame"
@@ -302,9 +332,6 @@ onBeforeUnmount(() => {
         :style="{ height: `${frameHeight}px` }"
         @load="onFrameLoad"
       />
-      <div v-if="token && !iframeLoaded" class="plugin-ui-dialog__state plugin-ui-dialog__state--overlay">
-        {{ loadingSession ? "正在打开插件界面…" : "正在加载插件界面…" }}
-      </div>
     </div>
   </AppModal>
   <FolderPickerModal
@@ -324,11 +351,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .plugin-ui-dialog { position: relative; background: var(--surface); }
+.plugin-ui-fullscreen--pending { opacity: 0; pointer-events: none; }
 .plugin-ui-dialog__frame { display: block; width: 100%; border: 0; background: var(--surface); }
 .plugin-ui-fullscreen { position: fixed; inset: 0; z-index: var(--z-modal); }
 .plugin-ui-dialog--fullscreen { width: 100vw; height: 100vh; min-height: 0; background: transparent; }
 .plugin-ui-dialog--fullscreen .plugin-ui-dialog__frame { height: 100%; background: transparent; }
-.plugin-ui-dialog--fullscreen .plugin-ui-dialog__state { min-height: 100vh; background: rgba(15, 23, 42, 0.45); }
 .plugin-ui-dialog__state {
   display: grid;
   place-items: center;
@@ -338,5 +365,4 @@ onBeforeUnmount(() => {
   font-size: 13px;
   text-align: center;
 }
-.plugin-ui-dialog__state--overlay { position: absolute; inset: 0; background: var(--surface); }
 </style>

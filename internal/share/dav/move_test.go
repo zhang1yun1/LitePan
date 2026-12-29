@@ -204,6 +204,7 @@ func TestCrossDirectoryMoveOverwrite(t *testing.T) {
 	}{
 		{"T", true, true, http.StatusNoContent},
 		{"F", true, false, http.StatusPreconditionFailed},
+		{"", true, true, http.StatusNoContent},
 		{"T", false, false, http.StatusCreated},
 	} {
 		d := &exactMoveDriver{moveTestDriver: &moveTestDriver{children: map[string][]domain.FileItem{
@@ -215,7 +216,11 @@ func TestCrossDirectoryMoveOverwrite(t *testing.T) {
 		}
 		s := newMoveTestServer(t, d)
 		r := moveRequest("A/a", "B/a")
-		r.Header.Set("Overwrite", tc.header)
+		if tc.header == "" {
+			r.Header.Del("Overwrite")
+		} else {
+			r.Header.Set("Overwrite", tc.header)
+		}
 		w := httptest.NewRecorder()
 		s.serveMove(w, r)
 		if w.Code != tc.status || d.overwrite != tc.replace || len(d.deleted) > 0 || len(d.renamed) > 0 {

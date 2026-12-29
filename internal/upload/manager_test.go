@@ -17,6 +17,7 @@ import (
 	"litepan/internal/core/driverexec"
 	"litepan/internal/domain"
 	"litepan/internal/driver"
+	"litepan/internal/driver/uploadutil"
 	"litepan/internal/eventbus"
 	"litepan/internal/file"
 	"litepan/internal/playback"
@@ -490,8 +491,10 @@ func TestDeleteUploadedFilePublishesMutation(t *testing.T) {
 	got := make(chan eventbus.FileMutated, 1)
 	eventbus.Subscribe(bus, func(_ context.Context, e eventbus.FileMutated) { got <- e })
 
+	exec := driverexec.New(fakeProvider{drv: &fakeDeleterDriver{}}, nil)
 	m := NewManager(Options{
-		Exec:    driverexec.New(fakeProvider{drv: &fakeDeleterDriver{}}, nil),
+		Exec:    exec,
+		Files:   file.NewService(exec, nil, nil, bus, nil, nil),
 		Bus:     bus,
 		DataDir: t.TempDir(),
 	})
@@ -526,8 +529,10 @@ func TestDeleteUploadedFilePublishesMutation(t *testing.T) {
 }
 
 func TestDeleteUploadedFileFailureKeepsTask(t *testing.T) {
+	exec := driverexec.New(fakeProvider{drv: &failingDeleterDriver{}}, nil)
 	m := NewManager(Options{
-		Exec:    driverexec.New(fakeProvider{drv: &failingDeleterDriver{}}, nil),
+		Exec:    exec,
+		Files:   file.NewService(exec, nil, nil, nil, nil, nil),
 		DataDir: t.TempDir(),
 	})
 
@@ -554,6 +559,21 @@ func TestDeleteUploadedFileFailureKeepsTask(t *testing.T) {
 	m.mu.Unlock()
 	if !stillThere {
 		t.Fatal("task removed before cloud delete succeeded")
+	}
+}
+
+func TestDeleteWithoutFileServiceKeepsUploadedTask(t *testing.T) {
+	m := NewManager(Options{DataDir: t.TempDir()})
+	m.tasks["task"] = &taskState{Task: Task{TaskID: "task", Status: StatusSuccess, Result: map[string]any{"file_id": "file"}}}
+	if found, err := m.Delete(t.Context(), "task", true); !found || err == nil {
+		t.Fatalf("缺失文件服务仍删除成功: %v, %v", found, err)
+	}
+	result := m.BatchDelete(t.Context(), []string{"task"}, true, false)
+	if !slices.Equal(result.FailedTaskIDs, []string{"task"}) {
+		t.Fatalf("批删应保留失败任务: %+v", result)
+	}
+	if found, err := m.Delete(t.Context(), "task", false); !found || err != nil {
+		t.Fatalf("仅移除任务不依赖文件服务: %v, %v", found, err)
 	}
 }
 
@@ -596,6 +616,37 @@ func TestBatchDeleteOwnedFolderRemovesBatchRootOnce(t *testing.T) {
 	}
 	if len(drv.deleted) != 1 || len(drv.deleted[0]) != 1 || drv.deleted[0][0] != "uploaded-folder" {
 		t.Fatalf("deleted calls = %#v, want one root-folder delete", drv.deleted)
+	}
+}
+
+func TestBatchDeletePreservesPathIDs(t *testing.T) {
+	const parent, root, fileID = "/媒体 ", "/媒体 /电影 ", "/媒体 /电影 /正片.mkv "
+	for _, tc := range []struct {
+		name       string
+		deleteRoot bool
+		want       string
+	}{
+		{"逐文件", false, fileID},
+		{"整目录", true, root},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := &fakeDeleterDriver{listed: map[string][]domain.FileItem{
+				parent: {{ID: root, Name: "电影 ", IsDir: true}, {ID: "/媒体 /电影", Name: "电影", IsDir: true}},
+				"/媒体":  {{ID: "/媒体 /电影", Name: "电影", IsDir: true}},
+			}}
+			exec := driverexec.New(fakeProvider{drv: drv}, nil)
+			m := NewManager(Options{Exec: exec, Files: file.NewService(exec, nil, nil, nil, nil, nil), DataDir: t.TempDir()})
+			m.mu.Lock()
+			st := m.newTaskStateLocked(CreateParams{AccountID: 7, TargetPath: root, BatchID: "batch", BatchName: "电影 ", BatchRootID: root, BatchRootParentID: parent, BatchRootOwned: true})
+			st.Status = StatusSuccess
+			st.Result["file_id"] = fileID
+			m.addTaskLocked(st)
+			m.mu.Unlock()
+			result := m.BatchDelete(t.Context(), []string{st.TaskID}, true, tc.deleteRoot)
+			if len(result.DeletedTaskIDs) != 1 || len(drv.deleted) != 1 || !slices.Equal(drv.deleted[0], []string{tc.want}) {
+				t.Fatalf("删除必须保留完整路径，实际请求 %q，结果 %+v", drv.deleted, result)
+			}
+		})
 	}
 }
 
@@ -789,6 +840,18 @@ func TestBatchDeletePausedFolderDoesNotDeleteBatchRoot(t *testing.T) {
 	}
 }
 
+func TestResumedProgressNumericTypes(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  int64
+	}{{int64(4), 4}, {int(4), 4}, {float64(4.9), 4}, {"4", 0}} {
+		progress, uploaded := resumedProgress(&taskState{resumeData: map[string]any{"uploaded_bytes": tc.value, "progress": "10"}})
+		if uploaded != tc.want || progress != 0 {
+			t.Errorf("断点值 %#v (%T)：uploaded=%d progress=%d", tc.value, tc.value, uploaded, progress)
+		}
+	}
+}
+
 func TestResumeWaitsForPreviousRunAndReusesCheckpoint(t *testing.T) {
 	releaseFirst := make(chan struct{})
 	defer func() {
@@ -868,7 +931,7 @@ func TestResumeWaitsForPreviousRunAndReusesCheckpoint(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("继续上传未启动")
 	}
-	if uploaded, ok := mapInt64(state["uploaded_bytes"]); !ok || uploaded != 4 {
+	if uploaded, ok := uploadutil.MapInt64(state["uploaded_bytes"]); !ok || uploaded != 4 {
 		t.Fatalf("resume uploaded_bytes=%v want 4", state["uploaded_bytes"])
 	}
 	parts, ok := state["completed_slices"].([]any)

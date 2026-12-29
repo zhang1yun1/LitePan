@@ -37,6 +37,8 @@ import (
 	"litepan/internal/file"
 	"litepan/internal/fnosproxy"
 	"litepan/internal/fusemount"
+	"litepan/internal/hlsproxy"
+	"litepan/internal/localresources"
 	"litepan/internal/logx"
 	"litepan/internal/mediaorganize"
 	"litepan/internal/notification"
@@ -46,7 +48,6 @@ import (
 	"litepan/internal/quarktv"
 	"litepan/internal/settings"
 	"litepan/internal/share/dav"
-	"litepan/internal/spacecleanup"
 	"litepan/internal/strm"
 	"litepan/internal/strmdelete"
 	"litepan/internal/strmscrape"
@@ -58,6 +59,7 @@ var webFS embed.FS
 
 // Deps 是 API 层所需依赖（只依赖接口/服务，不感知具体存储实现）。
 type Deps struct {
+	AvailableDrivers  driverLister
 	Logs              *logx.Manager
 	AccountSvc        *account.Service
 	AccountProfile    *accountprofile.Service
@@ -92,8 +94,9 @@ type Deps struct {
 	Notifications     *notification.Service
 	Announcement      *announcement.Service
 	BackupRestore     *backuprestore.Service
-	SpaceCleanup      *spacecleanup.Service
 	Plugins           *plugin.Service
+	LocalResources    *localresources.Service
+	Secret            []byte
 	DataDir           string
 	StrmDir           string
 	OnSettingsUpdated func(map[string]string)
@@ -101,6 +104,7 @@ type Deps struct {
 
 // Handler 持有处理请求所需的依赖。
 type Handler struct {
+	availableDrivers  driverLister
 	bootID            string
 	logs              *logx.Manager
 	log               *slog.Logger
@@ -135,8 +139,9 @@ type Handler struct {
 	notifications     *notification.Service
 	announcement      *announcement.Service
 	backupRestore     *backuprestore.Service
-	spaceCleanup      *spacecleanup.Service
+	localResources    *localresources.Service
 	plugins           *plugin.Service
+	hlsProxy          *hlsproxy.Service
 	dataDir           string
 	strmDir           string
 	onSettingsUpdated func(map[string]string)
@@ -153,6 +158,7 @@ func NewRouter(d Deps) http.Handler {
 		apiLog = d.Logs.For(logx.ModuleAPI)
 	}
 	h := &Handler{
+		availableDrivers:  d.AvailableDrivers,
 		bootID:            uuid.NewString(),
 		logs:              d.Logs,
 		log:               apiLog,
@@ -187,13 +193,15 @@ func NewRouter(d Deps) http.Handler {
 		notifications:     d.Notifications,
 		announcement:      d.Announcement,
 		backupRestore:     d.BackupRestore,
-		spaceCleanup:      d.SpaceCleanup,
 		plugins:           d.Plugins,
 		dataDir:           d.DataDir,
 		strmDir:           d.StrmDir,
 		onSettingsUpdated: d.OnSettingsUpdated,
 	}
-
+	h.localResources = d.LocalResources
+	if len(d.Secret) > 0 {
+		h.hlsProxy = hlsproxy.New(d.Secret)
+	}
 	r := chi.NewRouter()
 	r.Use(chimw.RequestID)
 	r.Use(h.attachRequestLogger)
@@ -203,6 +211,10 @@ func NewRouter(d Deps) http.Handler {
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", h.health)
+		if h.hlsProxy != nil {
+			r.Get("/hls", h.hlsProxy.ServeHTTP)
+			r.Head("/hls", h.hlsProxy.ServeHTTP)
+		}
 		r.Get("/auth/status", h.authStatus)
 		r.Post("/auth/login", h.authLogin)
 		r.Post("/auth/logout", h.authLogout)
@@ -228,17 +240,26 @@ func NewRouter(d Deps) http.Handler {
 				r.Post("/automation/events", h.automationWebhook)
 				r.With(h.requireOpenScope("")).Get("/meta", h.openV1Meta)
 				r.With(h.requireOpenScope("")).Get("/media/parse-name", h.openMediaParseName)
+				r.With(h.requireOpenScope("local-resources.read")).Get("/local-resources", h.openLocalResources)
+				r.With(h.requireOpenScope("local-resources.delete")).Post("/local-resources/grants", h.openLocalResourceGrant)
+				r.With(h.requireOpenScope("local-resources.delete")).Post("/local-resources/grants/{grant_id}/commit", h.openLocalResourceCommit)
+				r.With(h.requireOpenScope("local-resources.delete")).Post("/local-resources/backup-temps/cleanup", h.openBackupTempCleanup)
+				r.With(h.requireOpenScope("caches.invalidate")).Post("/caches/invalidate", h.openCacheInvalidate)
+				r.With(h.requireOpenScope("databases.maintenance")).Post("/databases/maintenance", h.openDatabaseMaintenance)
 				r.With(h.requireOpenScope("accounts.read")).Get("/accounts", h.openAccounts)
 				r.With(h.requireOpenScope("files.read")).Get("/files/list", h.openFileList)
 				r.With(h.requireOpenScope("files.read")).Get("/files/info", h.openFileInfo)
 				r.With(h.requireOpenScope("files.stream")).Get("/files/content", h.openFileContent)
 				r.With(h.requireOpenScope("files.upload")).Post("/files/upload", h.openFileUpload)
+				r.With(h.requireOpenScope("files.write")).Post("/files/create-folder", h.openFileCreateFolder)
+				r.With(h.requireOpenScope("files.write")).Post("/files/rename", h.openFileRename)
+				r.With(h.requireOpenScope("files.write")).Post("/files/move", h.openFileMove)
+				r.With(h.requireOpenScope("files.write")).Post("/files/copy", h.openFileCopy)
+				r.With(h.requireOpenScope("files.delete")).Post("/files/delete", h.openFileDelete)
 				r.With(h.requireOpenScope("local-upload.read")).Get("/local-upload/config", h.openLocalUploadConfig)
 				r.With(h.requireOpenScope("local-upload.write")).Post("/local-upload/config", h.openUpdateLocalUploadConfig)
-				r.With(h.requireOpenScope("playback.probe")).Post("/playback/probe", h.openPlaybackProbe)
-				r.With(h.requireOpenScope("cleanup.scan")).Post("/cleanup/scan", h.scanSpaceCleanup)
-				r.With(h.requireOpenScope("cleanup.execute")).Post("/cleanup/execute", h.executeSpaceCleanup)
-				r.With(h.requireOpenScope("cleanup.scan")).Get("/cleanup/report", h.latestSpaceCleanupReport)
+				r.With(h.requireOpenScope("playback.read")).Post("/playback/describe", h.openPlaybackDescribe)
+				r.With(h.requireOpenScope("playback.read")).Post("/playback/request", h.openPlaybackRequest)
 			})
 		})
 		r.Group(func(r chi.Router) {
@@ -247,11 +268,9 @@ func NewRouter(d Deps) http.Handler {
 				r.Get("/routes", h.crossTransferRoutes)
 				r.Get("/last-route", h.crossTransferLastRoute)
 				r.Put("/last-route", h.crossTransferRememberRoute)
-				r.Post("/scan", h.crossTransferScan)
 				r.Post("/scan/stream", h.crossTransferScanStream)
 				r.Post("/probe", h.crossTransferProbe)
 				r.Post("/execute", h.crossTransferExecute)
-				r.Post("/plain-enqueue", h.crossTransferPlainEnqueue)
 				r.Post("/plain-enqueue/stream", h.crossTransferPlainEnqueueStream)
 			})
 			r.Get("/logs", h.listLogs)
@@ -520,7 +539,6 @@ func NewRouter(d Deps) http.Handler {
 					r.Post("/torrent/prepare", h.prepareOfflineTorrent)
 					r.Post("/torrent", h.addOfflineTorrent)
 					r.Get("/tasks", h.listOfflineDownloadTasks)
-					r.Post("/tasks/refresh", h.refreshOfflineDownloadTasks)
 					r.Post("/tasks/batch-delete", h.batchDeleteOfflineDownloadTasks)
 					r.Delete("/tasks/{taskID}", h.deleteOfflineDownloadTask)
 				})

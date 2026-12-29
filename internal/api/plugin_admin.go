@@ -45,7 +45,7 @@ func (h *Handler) inspectPluginPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -123,7 +123,7 @@ func (h *Handler) runPluginTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, domain.Errorf(domain.CodeNotImplement, "插件服务不可用"))
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
 	var req runPluginToolRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, err)

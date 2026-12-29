@@ -28,6 +28,8 @@ export interface PluginManifest {
   style?: string;
   ui?: string;
   ui_bare?: boolean;
+  ui_size?: "sm" | "md" | "lg" | "xl";
+  ui_hide_title?: boolean;
   api_version: number;
   permissions?: string[];
   executables: Record<string, string>;
@@ -43,6 +45,8 @@ export interface InstalledPlugin {
   style?: string;
   ui?: string;
   ui_bare?: boolean;
+  ui_size?: "sm" | "md" | "lg" | "xl";
+  ui_hide_title?: boolean;
   api_version: number;
   permissions?: string[];
   tools: PluginTool[];

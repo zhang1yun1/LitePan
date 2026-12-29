@@ -19,6 +19,11 @@ import (
 	"litepan/internal/playback"
 )
 
+func crossTransferResumeOffset(path string) (int64, error) {
+	checkpoint, err := loadCrossTransferCheckpoint(path)
+	return checkpoint.Offset, err
+}
+
 func TestCrossTransferCheckpointProtectsSparseFile(t *testing.T) {
 	f, err := os.Create(filepath.Join(t.TempDir(), "task.bin"))
 	if err != nil {
@@ -27,11 +32,17 @@ func TestCrossTransferCheckpointProtectsSparseFile(t *testing.T) {
 	defer f.Close()
 	_, _ = f.WriteAt([]byte("abc"), 0)
 	_, _ = f.WriteAt([]byte("tail"), 100)
-	if err := saveCrossTransferCheckpoint(f, 3); err != nil {
+	if err := saveCrossTransferCheckpointVersion(f, 3, crossTransferSourceVersion{}); err != nil {
 		t.Fatal(err)
 	}
 	if offset, err := crossTransferResumeOffset(f.Name()); err != nil || offset != 3 {
 		t.Fatalf("不能把文件长度当连续断点：offset=%d err=%v", offset, err)
+	}
+	if err := os.WriteFile(f.Name()+".download", []byte("3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadCrossTransferCheckpoint(f.Name()); err != nil || got != (crossTransferCheckpointData{Offset: 3}) {
+		t.Fatalf("旧整数断点应保留偏移且无源版本：%+v，%v", got, err)
 	}
 	for _, invalid := range []string{"invalid", "-1", "999"} {
 		if err := os.WriteFile(f.Name()+".download", []byte(invalid), 0o600); err != nil {

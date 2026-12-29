@@ -15,7 +15,6 @@ import (
 	"litepan/internal/file"
 	mediarules "litepan/internal/mediaorganize/rules"
 	"litepan/internal/playback"
-	"litepan/internal/settings"
 )
 
 var episodeNamePattern = regexp.MustCompile(`(?i)(` +
@@ -26,8 +25,6 @@ var episodeNamePattern = regexp.MustCompile(`(?i)(` +
 	`)`)
 
 const defaultExtensions = "mp4;mkv;avi;mov;wmv;flv;ts;m2ts;mpg;mpeg;webm;mp3;flac;aac;wav;m4a;iso"
-
-var defaultMediaExts = parseExtensions(settings.DefaultStrmExtensions)
 
 type ScanSettings struct {
 	DefaultExtensions      string
@@ -160,7 +157,7 @@ func ScanTask(ctx context.Context, task *domain.StrmTask, deps ScanDeps, runMode
 		return result, domain.Errorf(domain.CodeValidation, "没有可用分支，请添加入口分支或监控分支后再执行")
 	}
 
-	harvest := newScanHarvest()
+	harvest := newScanHarvest(rules.syncMetadata)
 	state := harvest.state
 
 	var monitorScopes, childScopes []scanScope
@@ -259,16 +256,19 @@ type scanHarvest struct {
 	subtreeHasMedia map[string]bool
 }
 
-func newScanHarvest() scanHarvest {
-	return scanHarvest{
+func newScanHarvest(syncMetadata bool) scanHarvest {
+	h := scanHarvest{
 		state: &branchScanState{
 			skippedDirs:    make(map[string]struct{}),
 			remoteChildren: make(map[string]map[string]struct{}),
-			metadataDirs:   make(map[string]metadataDirectory),
 		},
-		dirHasMedia:     make(map[string]bool),
-		subtreeHasMedia: make(map[string]bool),
 	}
+	if syncMetadata {
+		h.state.metadataDirs = make(map[string]metadataDirectory)
+		h.dirHasMedia = make(map[string]bool)
+		h.subtreeHasMedia = make(map[string]bool)
+	}
+	return h
 }
 
 type scanFinalizer struct {
@@ -320,19 +320,14 @@ func (f scanFinalizer) writeStrm(selected []mediaCandidate, owners scanOwnership
 		switch action {
 		case strmFileCreate:
 			result.GeneratedCount++
-		case strmFileUpdate:
-			result.UpdatedCount++
-		}
-		switch plan.action {
-		case strmFileCreate:
 			result.StrmGeneratedCount++
 		case strmFileUpdate:
-			result.StrmUpdatedCount++
-		default:
-			if plan.moveLegacy {
+			result.UpdatedCount++
+			if plan.action == strmFileUpdate || plan.moveLegacy {
 				result.StrmUpdatedCount++
 			}
 		}
+
 	}
 	return result, seen
 }
@@ -743,7 +738,6 @@ func walkBaseBranchEntry(
 	}
 	recordMetadataDirectory(state.metadataDirs, scope.parentID, relDirs)
 
-	currentKey := dirKey(relDirs)
 	outputFolder := rules.outputRelDir
 	localStrmChildren := localChildDirsWithStrm(strmRoot, outputFolder, relDirs)
 	localHasMedia := false
@@ -766,7 +760,9 @@ func walkBaseBranchEntry(
 			childRel := append(append([]string{}, relDirs...), name)
 			if _, ok := localStrmChildren[SafeName(name)]; ok {
 				state.skippedDirs[dirKey(childRel)] = struct{}{}
-				markSubtreeMedia(harvest.subtreeHasMedia, childRel)
+				if rules.syncMetadata {
+					markSubtreeMedia(harvest.subtreeHasMedia, childRel)
+				}
 				continue
 			}
 			branchParentIDs[childID] = struct{}{}
@@ -795,8 +791,8 @@ func walkBaseBranchEntry(
 			dirMeta = append(dirMeta, classified.metadata)
 		}
 	}
-	if localHasMedia {
-		harvest.dirHasMedia[currentKey] = true
+	if localHasMedia && rules.syncMetadata {
+		harvest.dirHasMedia[dirKey(relDirs)] = true
 		markSubtreeMedia(harvest.subtreeHasMedia, relDirs)
 	}
 	if len(dirMeta) > 0 {
@@ -848,7 +844,6 @@ func walkScope(
 		}
 		recordMetadataDirectory(state.metadataDirs, n.parentID, n.relDirs)
 		childNames := make(map[string]struct{})
-		dirKey := dirKey(n.relDirs)
 		localHasMedia := false
 		var dirMeta []metadataItem
 		var metadataChildren []node
@@ -902,9 +897,9 @@ func walkScope(
 		if scope.recursive && !n.metadataOnly {
 			recordRemoteChildren(state.remoteChildren, n.relDirs, childNames)
 		}
-		if localHasMedia {
+		if localHasMedia && rules.syncMetadata {
 			stack = append(stack, metadataChildren...)
-			harvest.dirHasMedia[dirKey] = true
+			harvest.dirHasMedia[dirKey(n.relDirs)] = true
 			markSubtreeMedia(harvest.subtreeHasMedia, n.relDirs)
 		}
 		if len(dirMeta) > 0 {

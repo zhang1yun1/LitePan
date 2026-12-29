@@ -14,7 +14,6 @@ const RECONNECT_MS = 10_000;
 
 let source: EventSource | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
-let pollInterval = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let mountedConsumers = 0;
 let authDenied = false;
@@ -45,11 +44,9 @@ export async function refreshUnread() {
   }
 }
 
-function startPolling(interval: number) {
-  if (pollTimer && pollInterval === interval) return;
-  if (pollTimer) clearInterval(pollTimer);
-  pollInterval = interval;
-  pollTimer = setInterval(() => void refreshUnread(), interval);
+function startPolling() {
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => void refreshUnread(), OFFLINE_POLL_MS);
 }
 
 function stopPolling() {
@@ -75,7 +72,7 @@ function scheduleReconnect() {
 function connectStream() {
   if (authDenied || source) return;
   if (typeof EventSource === "undefined") {
-    startPolling(OFFLINE_POLL_MS);
+    startPolling();
     return;
   }
   const es = new EventSource(STREAM_URL);
@@ -95,7 +92,7 @@ function connectStream() {
     // 自己接管重连，避免 EventSource 默认重连策略不可控。
     disconnectStream();
     if (authDenied) return;
-    startPolling(OFFLINE_POLL_MS);
+    startPolling();
     scheduleReconnect();
   };
 }

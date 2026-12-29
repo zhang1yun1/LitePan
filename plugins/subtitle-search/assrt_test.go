@@ -140,6 +140,12 @@ func TestSourceListAcceptsAssrt(t *testing.T) {
 	}
 }
 
+func TestSourceListRejectsWithdrawnShooter(t *testing.T) {
+	if _, err := sourceList([]any{"shooter"}); err == nil {
+		t.Fatal("已撤下的射手来源不应再被接受")
+	}
+}
+
 func TestAssrtPickFileMatchesTitleHint(t *testing.T) {
 	sub := assrtDetailSub{FileList: []assrtFileItem{
 		{Name: "碟中谍 2.Mission- Impossible II (2000).ass", URL: "https://example.test/2.ass"},

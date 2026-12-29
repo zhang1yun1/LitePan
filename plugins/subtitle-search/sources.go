@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -21,7 +20,6 @@ const (
 
 var (
 	thunderSearchAPI = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
-	shooterSearchAPI = "https://www.shooter.cn/api/subapi.php"
 )
 
 type candidate struct {
@@ -79,21 +77,10 @@ type thunderItem struct {
 	Languages  []string `json:"languages"`
 }
 
-type shooterEntry struct {
-	Desc  string `json:"Desc"`
-	Delay int64  `json:"Delay"`
-	Files []struct {
-		Ext  string `json:"Ext"`
-		Link string `json:"Link"`
-	} `json:"Files"`
-}
-
 func sourceLabel(source string) string {
 	switch source {
 	case "thunder":
 		return "迅雷字幕"
-	case "shooter":
-		return "射手"
 	case "assrt":
 		return "ASSRT"
 	default:
@@ -161,85 +148,6 @@ func searchThunder(ctx context.Context, env pluginEnv, query, expectedCID string
 			Release: release, Language: display, LangKey: langKey, Format: strings.ToUpper(ext),
 			URL: link, DurationMS: maxInt64(0, item.Duration), HashMatch: match, Match: "名称搜索",
 		})
-	}
-	return out, nil
-}
-
-func searchShooter(ctx context.Context, env pluginEnv, fileHash, fileName string) ([]candidate, error) {
-	started := time.Now()
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		items, err := searchShooterOnce(ctx, env, fileHash, fileName)
-		if err == nil {
-			return items, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil || time.Since(started) > 15*time.Second {
-			break
-		}
-		if attempt == 0 {
-			time.Sleep(250 * time.Millisecond)
-		}
-	}
-	return nil, lastErr
-}
-
-func searchShooterOnce(ctx context.Context, env pluginEnv, fileHash, fileName string) ([]candidate, error) {
-	requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	form := url.Values{
-		"filehash": {fileHash},
-		"pathinfo": {fileName},
-		"format":   {"json"},
-		"lang":     {"chn"},
-	}
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, shooterSearchAPI, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("User-Agent", externalUserAgent)
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := env.httpClient.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("连接射手接口失败：%w", err)
-	}
-	defer response.Body.Close()
-	raw, err := readBody(response.Body, 4<<20)
-	if err != nil {
-		return nil, fmt.Errorf("读取射手响应失败：%w", err)
-	}
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("射手接口 HTTP %d", response.StatusCode)
-	}
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || (len(raw) == 1 && (raw[0] == 0xff || raw[0] == 0)) {
-		// 射手对没有匹配的文件会返回单个 0xff。
-		return nil, nil
-	}
-	var entries []shooterEntry
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, fmt.Errorf("射手响应无法解析（可能需要更换来源）")
-	}
-	out := make([]candidate, 0)
-	seen := make(map[string]bool)
-	for _, entry := range entries {
-		for _, file := range entry.Files {
-			link := strings.TrimSpace(file.Link)
-			ext := normalizeSubtitleExt(file.Ext, link)
-			if link == "" || ext == "" || seen[link] {
-				continue
-			}
-			seen[link] = true
-			release := strings.TrimSpace(entry.Desc)
-			if release == "" {
-				release = fileName
-			}
-			out = append(out, candidate{
-				ID: candidateID("shooter", link), Source: "shooter", SourceName: sourceLabel("shooter"),
-				Release: release, Language: "中文", LangKey: "unknown", Format: strings.ToUpper(ext),
-				URL: link, HashMatch: true, Match: "文件哈希",
-			})
-		}
 	}
 	return out, nil
 }
@@ -332,9 +240,6 @@ func prepareCandidates(list []candidate, mediaDurationMS int64, videoName string
 }
 
 func candidateMatch(item candidate) string {
-	if item.Source == "shooter" {
-		return "文件哈希"
-	}
 	if item.HashMatch {
 		return "CID 匹配"
 	}

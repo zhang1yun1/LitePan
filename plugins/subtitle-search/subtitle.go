@@ -35,7 +35,7 @@ type previewData struct {
 var subtitleDownloadClient = &http.Client{Timeout: 25 * time.Second}
 
 func downloadSubtitle(ctx context.Context, source, link string) ([]byte, error) {
-	if source != "thunder" && source != "shooter" && source != "assrt" {
+	if source != "thunder" && source != "assrt" {
 		return nil, fmt.Errorf("未知的字幕来源：%s", source)
 	}
 	parsed, err := url.Parse(link)
@@ -47,9 +47,7 @@ func downloadSubtitle(ctx context.Context, source, link string) ([]byte, error) 
 		return nil, fmt.Errorf("字幕下载地址无效：%w", err)
 	}
 	request.Header.Set("User-Agent", externalUserAgent)
-	if source == "shooter" {
-		request.Header.Set("Referer", "https://www.shooter.cn/")
-	} else if source == "assrt" {
+	if source == "assrt" {
 		request.Header.Set("Referer", "https://assrt.net/")
 	}
 	response, err := subtitleDownloadClient.Do(request)

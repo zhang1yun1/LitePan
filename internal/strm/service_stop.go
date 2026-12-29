@@ -48,7 +48,6 @@ func (s *Service) clearTaskRunState(taskID int64, accountID int64) {
 
 func scanPatchAfterRun(err error, result ScanResult) domain.StrmScanPatch {
 	patch := domain.StrmScanPatch{
-		PausedReason:   "",
 		ScannedCount:   result.ScannedCount,
 		GeneratedCount: result.GeneratedCount,
 		UpdatedCount:   result.UpdatedCount,
@@ -56,24 +55,18 @@ func scanPatchAfterRun(err error, result ScanResult) domain.StrmScanPatch {
 		LastScanStatus: "ok",
 		Status:         domain.StrmStatusActive,
 	}
-	if err == nil {
-		if result.Protected {
-			patch.LastScanStatus = "protected"
-			patch.ErrorMessage = result.ProtectReason
-		} else if len(result.Failures) > 0 {
-			patch.LastScanStatus = "partial"
-			patch.ErrorMessage = fmt.Sprintf("%d 项未成功处理", len(result.Failures))
-		}
-		return patch
-	}
-	if errors.Is(err, context.Canceled) {
-		patch.Status = domain.StrmStatusActive
+	switch {
+	case errors.Is(err, context.Canceled):
 		patch.LastScanStatus = "stopped"
-		patch.ErrorMessage = ""
-		return patch
+	case err != nil:
+		patch.LastScanStatus = "failed"
+		patch.ErrorMessage = err.Error()
+	case result.Protected:
+		patch.LastScanStatus = "protected"
+		patch.ErrorMessage = result.ProtectReason
+	case len(result.Failures) > 0:
+		patch.LastScanStatus = "partial"
+		patch.ErrorMessage = fmt.Sprintf("%d 项未成功处理", len(result.Failures))
 	}
-	patch.Status = domain.StrmStatusActive
-	patch.ErrorMessage = err.Error()
-	patch.LastScanStatus = "failed"
 	return patch
 }

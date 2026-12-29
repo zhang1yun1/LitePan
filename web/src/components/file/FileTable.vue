@@ -803,10 +803,7 @@ function handleHeaderMenuKeydown(event: KeyboardEvent) {
             </div>
           </td>
           <td class="size-col">{{ formatSize(f.size, f.is_dir) }}</td>
-          <td class="time-col">
-            <span class="file-time-full">{{ formatTime(f.mod_time) }}</span>
-            <span class="file-time-compact">{{ formatCompactTime(f.mod_time) }}</span>
-          </td>
+          <td class="time-col">{{ isMobile ? formatCompactTime(f.mod_time) : formatTime(f.mod_time) }}</td>
         </tr>
         <tr
           v-if="hasMoreListFiles && !showEmptyRow"
@@ -1024,10 +1021,6 @@ function handleHeaderMenuKeydown(event: KeyboardEvent) {
   overflow-x: auto;
   position: relative;
   border-radius: 0 0 12px 12px;
-}
-
-.file-list.view-grid {
-  overflow: visible;
 }
 
 @media (max-width: 768px), (pointer: coarse) {

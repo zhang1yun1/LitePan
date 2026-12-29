@@ -4,6 +4,7 @@ package fuse
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -20,11 +21,12 @@ import (
 )
 
 type recordingUploadManager struct {
-	tempDir string
-	params  []upload.CreateParams
-	renamed []string
-	deleted []string
-	tasks   map[string]*upload.Task
+	tempDir   string
+	params    []upload.CreateParams
+	renamed   []string
+	deleted   []string
+	tasks     map[string]*upload.Task
+	deleteErr error
 }
 
 func (m *recordingUploadManager) Create(_ context.Context, params upload.CreateParams) (*upload.Task, error) {
@@ -46,6 +48,9 @@ func (m *recordingUploadManager) RenameTask(_ context.Context, taskID, newName, 
 
 func (m *recordingUploadManager) Delete(_ context.Context, taskID string, _ bool) (bool, error) {
 	m.deleted = append(m.deleted, taskID)
+	if m.deleteErr != nil {
+		return false, m.deleteErr
+	}
 	return true, nil
 }
 
@@ -112,6 +117,22 @@ func TestStagingRenameUpdatesNodeAndTask(t *testing.T) {
 	}
 	if len(manager.renamed) != 1 || manager.renamed[0] != "task-1:movie.mp4" {
 		t.Fatalf("应联动更新上传任务名，实际 %v", manager.renamed)
+	}
+}
+
+func TestStagingUnlinkFailureKeepsTempFile(t *testing.T) {
+	manager := &recordingUploadManager{tempDir: t.TempDir(), deleteErr: errors.New("worker busy")}
+	dir := &cloudDir{b: &backend{deps: Deps{}, mount: &domain.FuseMount{ID: 1, AccountID: 1}}}
+	tempPath := filepath.Join(t.TempDir(), "movie.tmp")
+	if err := os.WriteFile(tempPath, []byte("pending upload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &stagingFile{b: dir.b, name: "movie.tmp", tempPath: tempPath, uploads: manager, taskID: "task-1"}
+	if errno := dir.unlinkStaging(st); errno == 0 {
+		t.Fatal("取消上传任务失败时 unlinkStaging 不应报告成功")
+	}
+	if _, err := os.Stat(tempPath); err != nil {
+		t.Fatalf("取消上传任务失败时应保留临时文件：%v", err)
 	}
 }
 

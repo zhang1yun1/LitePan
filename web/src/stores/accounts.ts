@@ -14,7 +14,9 @@ export const useAccountsStore = defineStore("accounts", () => {
   const { unlocked: devUnlocked, init: devUnlockInit } = useDeveloperUnlock();
   // 可选驱动列表：内部实验性驱动需解锁开发模式后才展示。
   const visibleDrivers = computed(() =>
-    devUnlocked.value ? drivers.value : drivers.value.filter((d) => !d.internal_experimental),
+    drivers.value.filter(
+      (d) => (devUnlocked.value || !d.internal_experimental) && d.available !== false,
+    ),
   );
   const loading = ref(false);
   // 进行中去重：多个面板同时挂载时共享同一次 /accounts 请求，避免并发重复拉取。
@@ -39,18 +41,15 @@ export const useAccountsStore = defineStore("accounts", () => {
 
   async function loadDrivers() {
     void devUnlockInit();
-    if (drivers.value.length) return;
     drivers.value = await driversApi.list();
   }
 
-  async function create(payload: AccountPayload) {
-    await accountsApi.create(payload);
-    await loadAccounts();
-  }
-
-  async function update(id: number, payload: AccountPayload) {
-    await accountsApi.update(id, payload);
-    await loadAccounts();
+  async function save(payload: AccountPayload, id?: number) {
+    if (id === undefined) await accountsApi.create(payload);
+    else await accountsApi.update(id, payload);
+    void loadAccounts().catch(() => {
+      toast.warning("账号已保存，但列表刷新失败，请刷新页面查看。");
+    });
   }
 
   async function remove(id: number) {
@@ -87,8 +86,7 @@ export const useAccountsStore = defineStore("accounts", () => {
     loading,
     loadAccounts,
     loadDrivers,
-    create,
-    update,
+    save,
     remove,
     toggle,
     setDefault,

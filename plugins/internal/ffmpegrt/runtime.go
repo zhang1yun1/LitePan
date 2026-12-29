@@ -60,12 +60,9 @@ func sharedPath(exeName string) string {
 }
 
 func bundledArchive() (string, error) {
-	primary := filepath.Join("ffmpeg", runtime.GOOS+"-"+runtime.GOARCH+".gz")
-	legacy := filepath.Join("ffmpeg", "ffmpeg.gz")
-	for _, path := range []string{primary, legacy} {
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-			return path, nil
-		}
+	path := filepath.Join("ffmpeg", runtime.GOOS+"-"+runtime.GOARCH+".gz")
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		return path, nil
 	}
 	return "", errors.New("插件包缺少当前平台的 FFmpeg 压缩包，系统 PATH 中也没有 ffmpeg")
 }

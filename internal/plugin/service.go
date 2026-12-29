@@ -68,6 +68,8 @@ type View struct {
 	Logo        string    `json:"logo,omitempty"`
 	UI          string    `json:"ui,omitempty"`
 	UIBare      bool      `json:"ui_bare,omitempty"`
+	UISize      string    `json:"ui_size,omitempty"`
+	UIHideTitle bool      `json:"ui_hide_title,omitempty"`
 }
 
 type Staged struct {
@@ -102,7 +104,7 @@ type Service struct {
 	root       string
 	apiBaseURL string
 	log        *slog.Logger
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	installs   map[string]*installRecord
 	active     map[string]map[*context.CancelFunc]struct{}
 }
@@ -212,6 +214,12 @@ func (s *Service) cleanStaleStaging(stageDir string) {
 }
 
 func viewOf(record *installRecord) View {
+	tools := make([]Tool, 0, len(record.Manifest.Tools))
+	for _, tool := range record.Manifest.Tools {
+		if !tool.Hidden {
+			tools = append(tools, tool)
+		}
+	}
 	return View{
 		ID:          record.Manifest.ID,
 		Name:        record.Manifest.Name,
@@ -220,49 +228,58 @@ func viewOf(record *installRecord) View {
 		Description: record.Manifest.Description,
 		APIVersion:  record.Manifest.APIVersion,
 		Permissions: append([]string(nil), record.Manifest.Permissions...),
-		Tools:       append([]Tool(nil), record.Manifest.Tools...),
+		Tools:       tools,
 		Enabled:     record.Enabled,
 		InstalledAt: record.InstalledAt,
 		Style:       record.Style,
 		Logo:        record.Logo,
 		UI:          record.Manifest.UI,
 		UIBare:      record.Manifest.UIBare,
+		UISize:      record.Manifest.UISize,
+		UIHideTitle: record.Manifest.UIHideTitle,
 	}
 }
 
-func (s *Service) installationDirExists(record *installRecord) bool {
-	if record == nil || record.Manifest.ID == "" || record.Manifest.Version == "" {
-		return false
+func (s *Service) checkInstallDir(record *installRecord) error {
+	if record.Manifest.Version == "" {
+		return errors.New("缺少插件版本")
 	}
 	info, err := os.Stat(filepath.Join(s.root, record.Manifest.ID, record.Manifest.Version))
-	return err == nil && info.IsDir()
+	if err == nil && !info.IsDir() {
+		return errors.New("插件安装路径不是目录")
+	}
+	return err
 }
 
-// pruneMissingInstallsLocked 处理安装目录被手动删除的情况：等同卸载，清掉状态中的记录。
-func (s *Service) pruneMissingInstallsLocked() {
-	changed := false
-	for id, record := range s.installs {
-		if s.installationDirExists(record) {
-			continue
-		}
-		delete(s.installs, id)
-		s.cancelActiveLocked(id)
-		changed = true
+func (s *Service) checkAccess(record *installRecord) error {
+	if !record.Enabled {
+		return domain.Errorf(domain.CodePermissionDenied, "插件已停用")
 	}
-	if changed {
-		if err := s.saveStateLocked(); err != nil && s.log != nil {
-			s.log.Warn("清理已不存在的插件安装失败", "err", err)
-		}
+	if s.checkInstallDir(record) != nil {
+		return domain.Errorf(domain.CodePermissionDenied, "插件安装目录不可用")
 	}
+	return nil
 }
 
 func (s *Service) List() []View {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pruneMissingInstallsLocked()
 	out := make([]View, 0, len(s.installs))
-	for _, record := range s.installs {
+	changed := false
+	for id, record := range s.installs {
+		// 只有确认目录已删除才清理记录，临时不可读时保留安装状态。
+		if errors.Is(s.checkInstallDir(record), os.ErrNotExist) {
+			delete(s.installs, id)
+			s.cancelActiveLocked(id)
+			changed = true
+			continue
+		}
 		out = append(out, viewOf(record))
+	}
+	if changed {
+		if err := s.saveStateLocked(); err != nil && s.log != nil {
+			s.log.Warn("清理已不存在的插件安装失败", "err", err)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name == out[j].Name {
@@ -274,11 +291,10 @@ func (s *Service) List() []View {
 }
 
 func (s *Service) IsEnabled(pluginID string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pruneMissingInstallsLocked()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	record, ok := s.installs[strings.TrimSpace(pluginID)]
-	return ok && record.Enabled
+	return ok && s.checkAccess(record) == nil
 }
 
 func (s *Service) Stage(file io.Reader) (Staged, error) {
@@ -286,7 +302,9 @@ func (s *Service) Stage(file io.Reader) (Staged, error) {
 	if err != nil {
 		return Staged{}, domain.Wrap(domain.CodeInternal, err)
 	}
-	filename := filepath.Join(s.root, ".staging", id+".lpp")
+	stageDir := filepath.Join(s.root, ".staging")
+	s.cleanStaleStaging(stageDir)
+	filename := filepath.Join(stageDir, id+".lpp")
 	out, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return Staged{}, domain.Errorf(domain.CodeInternal, "创建插件上传文件失败")
@@ -431,14 +449,14 @@ func (s *Service) Uninstall(id string) error {
 
 func (s *Service) Authenticate(token string) (Principal, error) {
 	token = strings.TrimSpace(token)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	for _, record := range s.installs {
 		if record.Token == "" || subtle.ConstantTimeCompare([]byte(record.Token), []byte(token)) != 1 {
 			continue
 		}
-		if !record.Enabled {
-			return Principal{}, domain.Errorf(domain.CodePermissionDenied, "插件已停用")
+		if err := s.checkAccess(record); err != nil {
+			return Principal{}, err
 		}
 		return Principal{
 			PluginID: record.Manifest.ID,
@@ -448,21 +466,6 @@ func (s *Service) Authenticate(token string) (Principal, error) {
 		}, nil
 	}
 	return Principal{}, domain.Errorf(domain.CodeAdminAuthRequired, "缺少或无效的插件凭据")
-}
-
-func (s *Service) Tool(pluginID, toolID string) (Tool, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	record, ok := s.installs[pluginID]
-	if !ok {
-		return Tool{}, false
-	}
-	for _, tool := range record.Manifest.Tools {
-		if tool.ID == toolID {
-			return tool, true
-		}
-	}
-	return Tool{}, false
 }
 
 func validateToolInput(tool Tool, input map[string]any) error {
@@ -576,6 +579,7 @@ func (s *Service) RunTool(ctx context.Context, pluginID, toolID string, input ma
 		return ToolResult{}, domain.Errorf(domain.CodeValidation, "插件输入无法编码")
 	}
 	cmd := exec.CommandContext(callCtx, executablePath)
+	configurePluginProcess(cmd)
 	cmd.Dir = filepath.Join(s.root, manifest.ID, manifest.Version)
 	cmd.Env = s.pluginEnv(record, requestID)
 	stdin, err := cmd.StdinPipe()
@@ -597,7 +601,7 @@ func (s *Service) RunTool(ctx context.Context, pluginID, toolID string, input ma
 	_, writeErr := stdin.Write(append(payload, '\n'))
 	_ = stdin.Close()
 	if writeErr != nil {
-		_ = cmd.Process.Kill()
+		_ = killPluginProcess(cmd)
 		_ = cmd.Wait()
 		return ToolResult{}, domain.Errorf(domain.CodeInternal, "向插件发送请求失败")
 	}
@@ -612,18 +616,20 @@ func (s *Service) RunTool(ctx context.Context, pluginID, toolID string, input ma
 			Result    *ToolResult `json:"result"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
-			_ = cmd.Process.Kill()
+			_ = killPluginProcess(cmd)
 			_ = cmd.Wait()
 			return ToolResult{}, domain.Errorf(domain.CodeDriverError, "插件输出格式不正确")
 		}
 		if line.RequestID != "" && line.RequestID != requestID {
-			_ = cmd.Process.Kill()
+			_ = killPluginProcess(cmd)
 			_ = cmd.Wait()
 			return ToolResult{}, domain.Errorf(domain.CodeDriverError, "插件响应编号不匹配")
 		}
 		switch line.Type {
 		case "result":
 			if line.Result == nil {
+				_ = killPluginProcess(cmd)
+				_ = cmd.Wait()
 				return ToolResult{}, domain.Errorf(domain.CodeDriverError, "插件返回结果为空")
 			}
 			result = line.Result
@@ -632,11 +638,15 @@ func (s *Service) RunTool(ctx context.Context, pluginID, toolID string, input ma
 			if message == "" {
 				message = "插件执行失败"
 			}
+			_ = killPluginProcess(cmd)
 			_ = cmd.Wait()
 			return ToolResult{}, domain.Errorf(domain.CodeDriverError, "%s", message)
 		}
 	}
 	scanErr := scanner.Err()
+	if scanErr != nil {
+		_ = killPluginProcess(cmd)
+	}
 	waitErr := cmd.Wait()
 	if callCtx.Err() == context.DeadlineExceeded {
 		s.logPluginError(manifest.ID, "timeout", stderr.String())

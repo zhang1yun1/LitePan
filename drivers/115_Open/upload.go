@@ -3,7 +3,6 @@ package pan115open
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
@@ -834,83 +833,12 @@ func buildOSSHeaders(method, bucket, objectName string, token ossTokenData, sub 
 	if callbackVar != "" {
 		h.Set("x-oss-callback-var", base64.StdEncoding.EncodeToString([]byte(callbackVar)))
 	}
-	auth, err := buildOSSAuthorization(method, bucket, objectName, token.AccessKeyID, token.AccessKeySecret, h, sub)
+	auth, err := uploadutil.OSSAuthorization(method, bucket, objectName, token.AccessKeyID, token.AccessKeySecret, h, sub)
 	if err != nil {
 		return nil, err
 	}
 	h.Set("Authorization", auth)
 	return h, nil
-}
-
-func buildOSSAuthorization(method, bucket, objectName, accessKeyID, accessKeySecret string, headers http.Header, sub map[string]string) (string, error) {
-	canonicalHeaders := buildCanonicalOSSHeaders(headers)
-	canonicalResource := buildCanonicalOSSResource(bucket, objectName, sub)
-	stringToSign := strings.Join([]string{
-		strings.ToUpper(method),
-		headers.Get("Content-MD5"),
-		headers.Get("Content-Type"),
-		headers.Get("Date"),
-		canonicalHeaders + canonicalResource,
-	}, "\n")
-	mac := hmac.New(sha1.New, []byte(accessKeySecret))
-	if _, err := mac.Write([]byte(stringToSign)); err != nil {
-		return "", domain.Wrap(domain.CodeInternal, err)
-	}
-	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	return "OSS " + accessKeyID + ":" + sig, nil
-}
-
-func buildCanonicalOSSHeaders(headers http.Header) string {
-	type pair struct{ k, v string }
-	var ossHeaders []pair
-	for k, vs := range headers {
-		lower := strings.ToLower(strings.TrimSpace(k))
-		if !strings.HasPrefix(lower, "x-oss-") || len(vs) == 0 {
-			continue
-		}
-		normalized := strings.Join(strings.Fields(strings.TrimSpace(vs[0])), " ")
-		ossHeaders = append(ossHeaders, pair{lower, normalized})
-	}
-	sort.Slice(ossHeaders, func(i, j int) bool { return ossHeaders[i].k < ossHeaders[j].k })
-	var b strings.Builder
-	for _, p := range ossHeaders {
-		b.WriteString(p.k)
-		b.WriteByte(':')
-		b.WriteString(p.v)
-		b.WriteByte('\n')
-	}
-	return b.String()
-}
-
-func buildCanonicalOSSResource(bucket, objectName string, sub map[string]string) string {
-	objectKey := strings.TrimLeft(objectName, "/")
-	resource := "/" + bucket + "/" + objectKey
-	if len(sub) == 0 {
-		return resource
-	}
-	allowed := map[string]struct{}{
-		"uploads": {}, "uploadId": {}, "partNumber": {}, "sequential": {},
-	}
-	var keys []string
-	for k := range sub {
-		if _, ok := allowed[k]; ok {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	if len(keys) == 0 {
-		return resource
-	}
-	var items []string
-	for _, k := range keys {
-		v := sub[k]
-		if v == "" {
-			items = append(items, k)
-		} else {
-			items = append(items, k+"="+v)
-		}
-	}
-	return resource + "?" + strings.Join(items, "&")
 }
 
 func extractOSSCallbackHeaders(init *uploadInitData, fileSHA1 string) (callback, callbackVar string) {

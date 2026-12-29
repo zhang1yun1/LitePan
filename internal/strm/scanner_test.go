@@ -167,26 +167,32 @@ func TestWalkBaseBranchEntryTreatsSkippedLocalSTRMAsSubtreeMedia(t *testing.T) {
 	deps := ScanDeps{Files: files}
 	scope := scanScope{parentID: "show", relDirs: []string{"电视剧"}, baseEntry: true}
 
-	harvest := newScanHarvest()
-
-	children, _, err := walkBaseBranchEntry(
-		context.Background(), task, deps, scope,
-		scanRules{mediaExts: map[string]struct{}{"mkv": {}}, metadataExts: map[string]struct{}{"jpg": {}}, maxMetadataBytes: 10 << 20, syncMetadata: true, outputRelDir: "任务"},
-		make(map[string]struct{}), root, &harvest,
-	)
-	if err != nil {
-		t.Fatalf("扫描基础分支: %v", err)
-	}
-	if len(children) != 0 {
-		t.Fatalf("本地已有STRM的子树不应重新扫描，children=%d", len(children))
-	}
-	if _, ok := harvest.state.skippedDirs[dirKey([]string{"电视剧", "Season 1"})]; !ok {
-		t.Fatal("本地已有STRM的子树应记录为跳过目录")
-	}
-
-	got := filterMetadataItems(harvest.metadataItems, harvest.dirHasMedia, harvest.subtreeHasMedia, true, nil)
-	if len(got) != 1 || got[0].relPath != filepath.Join("任务", "电视剧", "poster.jpg") {
-		t.Fatalf("开启父目录元数据后应保留海报，结果=%v", metadataPaths(got))
+	for _, enabled := range []bool{false, true} {
+		harvest := newScanHarvest(enabled)
+		children, remote, err := walkBaseBranchEntry(
+			t.Context(), task, deps, scope,
+			scanRules{mediaExts: map[string]struct{}{"mkv": {}}, metadataExts: map[string]struct{}{"jpg": {}}, maxMetadataBytes: 10 << 20, syncMetadata: enabled, outputRelDir: "任务"},
+			make(map[string]struct{}), root, &harvest,
+		)
+		if err != nil {
+			t.Fatalf("扫描基础分支: %v", err)
+		}
+		if _, ok := remote["Season 1"]; !ok || len(children) != 0 {
+			t.Fatalf("已有STRM的子树应保留在远端清单但不重新扫描：%v，%v", remote, children)
+		}
+		if _, ok := harvest.state.skippedDirs[dirKey([]string{"电视剧", "Season 1"})]; !ok {
+			t.Fatal("本地已有STRM的子树应记录为跳过目录")
+		}
+		if !enabled {
+			if harvest.state.metadataDirs != nil || harvest.dirHasMedia != nil || harvest.subtreeHasMedia != nil || len(harvest.metadataItems) != 0 {
+				t.Fatal("关闭元数据同步后不应构建元数据集合")
+			}
+			continue
+		}
+		got := filterMetadataItems(harvest.metadataItems, harvest.dirHasMedia, harvest.subtreeHasMedia, true, nil)
+		if len(got) != 1 || got[0].relPath != filepath.Join("任务", "电视剧", "poster.jpg") {
+			t.Fatalf("开启父目录元数据后应保留海报，结果=%v", metadataPaths(got))
+		}
 	}
 }
 

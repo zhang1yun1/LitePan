@@ -39,7 +39,7 @@ type AuthCoordinator interface {
 
 // accountCredentialWriter 在同一个事务里提交账号和认证状态，避免只保存一半。
 type accountCredentialWriter interface {
-	CreateWithAuth(ctx context.Context, account *domain.Account, state *domain.AuthState) (int64, error)
+	CreateWithAuth(ctx context.Context, account *domain.Account, state *domain.AuthState, singleton bool) (int64, error)
 	UpdateWithAuth(ctx context.Context, account *domain.Account, state *domain.AuthState) error
 }
 
@@ -180,6 +180,8 @@ func (s *Service) Create(ctx context.Context, in Input) (View, error) {
 	if err := validateCreate(in); err != nil {
 		return View{}, err
 	}
+	drv, _ := driver.New(in.DriverType)
+	singleton := drv.Config().SingletonAccount
 	if taken, err := s.accounts.NameTaken(ctx, in.Name, 0); err != nil {
 		return View{}, err
 	} else if taken {
@@ -204,7 +206,9 @@ func (s *Service) Create(ctx context.Context, in Input) (View, error) {
 	authState := s.buildAuthState(0, nil, authFields, in.DriverType, true)
 	var id int64
 	if writer, ok := s.accounts.(accountCredentialWriter); ok {
-		id, err = writer.CreateWithAuth(ctx, a, authState)
+		id, err = writer.CreateWithAuth(ctx, a, authState, singleton)
+	} else if singleton {
+		return View{}, domain.Errorf(domain.CodeInternal, "账号仓储不支持单实例创建")
 	} else {
 		id, err = s.accounts.Create(ctx, a)
 		if err == nil && authState != nil {

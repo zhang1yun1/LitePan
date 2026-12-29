@@ -16,6 +16,17 @@ import (
 	"litepan/internal/upload"
 )
 
+func scanSourcesForTest(service *Service, ctx context.Context, accountID int64, roots []ScanRoot, methodID string) (*ScanResult, error) {
+	var result *ScanResult
+	err := service.ScanSourcesStream(ctx, accountID, roots, methodID, func(event StreamEvent) error {
+		if got, ok := event["result"].(*ScanResult); ok {
+			result = got
+		}
+		return nil
+	})
+	return result, err
+}
+
 func TestCleanupCreatedDirsSkipsNonEmptyDirectory(t *testing.T) {
 	drv := newCleanupDriver()
 	service := newCleanupService(t, drv)
@@ -190,6 +201,26 @@ func TestProbeFallsBackToTemporaryRapidUpload(t *testing.T) {
 	}
 	if items, listErr := drv.ListFiles(context.Background(), "root"); listErr != nil || len(items) != 0 {
 		t.Fatalf("临时探测目录应清理，items=%#v err=%v", items, listErr)
+	}
+}
+
+func TestTemporaryProbeReportsUploadErrorAndContinues(t *testing.T) {
+	drv := &rapidOnlyDriver{
+		cleanupDriver: newCleanupDriver(),
+		uploadErrors:  map[string]error{"a.bin": driver.StopRapidProbe(errors.New("试传失败"))},
+	}
+	var messages []any
+	err := newCleanupService(t, drv).ProbeStream(t.Context(), 1, 1, "root", "md5", []TransferFile{
+		{Name: "a.bin", Size: 1, Hash: "11111111111111111111111111111111"},
+		{Name: "b.bin", Size: 1, Hash: "22222222222222222222222222222222"},
+	}, func(event StreamEvent) error {
+		if event["event"] == "item" {
+			messages = append(messages, event["error"])
+		}
+		return nil
+	})
+	if err != nil || len(messages) != 2 || messages[0] != "试传失败" || messages[1] != "" {
+		t.Fatalf("临时试传失败应仅报告当前文件，消息=%v err=%v", messages, err)
 	}
 }
 
@@ -377,6 +408,38 @@ func TestExecuteFallbackQueuesFileWhenTargetPreparationFails(t *testing.T) {
 	}
 }
 
+type countingHashDriver struct {
+	*cleanupDriver
+	infos, hashes int
+}
+
+func (d *countingHashDriver) GetFileInfo(_ context.Context, id string) (*domain.FileItem, error) {
+	d.infos++
+	return &domain.FileItem{ID: id}, nil
+}
+
+func (d *countingHashDriver) ResolveTransferHash(context.Context, *domain.FileItem, string, bool) (string, error) {
+	d.hashes++
+	return "11111111111111111111111111111111", nil
+}
+
+func TestScanDefersMissingHash(t *testing.T) {
+	drv := &countingHashDriver{cleanupDriver: newCleanupDriver()}
+	drv.children[""] = []domain.FileItem{{ID: "file", Name: "movie.mkv", Size: 1}}
+	s := newCleanupService(t, drv)
+	scan, err := scanSourcesForTest(s, t.Context(), 1, []ScanRoot{{ParentID: "root", DisplayPath: "/"}}, "md5")
+	if err != nil || scan == nil || len(scan.Files) != 1 || scan.Files[0].Hash != "" || drv.infos != 0 || drv.hashes != 0 {
+		t.Fatalf("扫描不应补查指纹：%+v，%v，info=%d hash=%d", scan, err, drv.infos, drv.hashes)
+	}
+	f := TransferFile{SourceFileID: scan.Files[0].SourceFileID}
+	for range 2 {
+		hash, err := s.ensureFileHash(t.Context(), 1, &f, "md5")
+		if err != nil || hash != "11111111111111111111111111111111" || drv.infos != 1 || drv.hashes != 1 {
+			t.Fatalf("缺指纹应只补取一次：%q，%v，info=%d hash=%d", hash, err, drv.infos, drv.hashes)
+		}
+	}
+}
+
 func TestScanSourceDeepTreeDoesNotDeadlock(t *testing.T) {
 	drv := newCleanupDriver()
 	parentID := ""
@@ -430,7 +493,7 @@ func TestScanSourceReturnsDirectoryError(t *testing.T) {
 	drv.listErrors["broken"] = errors.New("上游列表失败")
 	service := newCleanupService(t, drv)
 
-	_, err := service.ScanSources(context.Background(), 1, []ScanRoot{{ParentID: "root", DisplayPath: "/媒体"}}, "md5")
+	_, err := scanSourcesForTest(service, context.Background(), 1, []ScanRoot{{ParentID: "root", DisplayPath: "/媒体"}}, "md5")
 	if err == nil || !strings.Contains(err.Error(), "/媒体/损坏目录") {
 		t.Fatalf("目录错误应带路径返回，得到 %v", err)
 	}
@@ -448,7 +511,7 @@ func TestScanSourceMarksIncompleteResult(t *testing.T) {
 	drv.children[""] = items
 	service := newCleanupService(t, drv)
 
-	result, err := service.ScanSources(context.Background(), 1, []ScanRoot{{ParentID: "root", DisplayPath: "/大目录"}}, "md5")
+	result, err := scanSourcesForTest(service, context.Background(), 1, []ScanRoot{{ParentID: "root", DisplayPath: "/大目录"}}, "md5")
 	if err != nil {
 		t.Fatalf("扫描失败: %v", err)
 	}
@@ -472,7 +535,7 @@ func TestScanSourcesMergesRootsAndRemovesNestedSelection(t *testing.T) {
 	}
 	service := newCleanupService(t, drv)
 
-	result, err := service.ScanSources(context.Background(), 1, []ScanRoot{
+	result, err := scanSourcesForTest(service, context.Background(), 1, []ScanRoot{
 		{ParentID: "movies", DisplayPath: "/媒体/电影", AncestorIDs: []string{"media"}},
 		{ParentID: "season", DisplayPath: "/媒体/电影/第一季"},
 		{ParentID: "music", DisplayPath: "/媒体/音乐", AncestorIDs: []string{"media"}},
@@ -500,7 +563,7 @@ func TestScanSourcesAllowsDriverRootID(t *testing.T) {
 		ID: "file", Name: "root.mkv", Size: 1,
 		Hash: map[domain.HashType]string{domain.HashMD5: "11111111111111111111111111111111"},
 	}}
-	result, err := newCleanupService(t, drv).ScanSources(
+	result, err := scanSourcesForTest(newCleanupService(t, drv),
 		context.Background(), 1, []ScanRoot{{ParentID: "-11", DisplayPath: "/"}}, "md5",
 	)
 	if err != nil || result.Total != 1 || result.Files[0].RelPath != "root.mkv" {
@@ -510,7 +573,7 @@ func TestScanSourcesAllowsDriverRootID(t *testing.T) {
 
 func TestScanSourcesRejectsDuplicateRootNames(t *testing.T) {
 	service := newCleanupService(t, newCleanupDriver())
-	_, err := service.ScanSources(context.Background(), 1, []ScanRoot{
+	_, err := scanSourcesForTest(service, context.Background(), 1, []ScanRoot{
 		{ParentID: "a", DisplayPath: "/A/电影"},
 		{ParentID: "b", DisplayPath: "/B/电影"},
 	}, "md5")

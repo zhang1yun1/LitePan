@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,27 @@ func scopedScrapeService(t *testing.T, host string) (*Service, string) {
 	return svc, show
 }
 
+func TestArtworkPreservesLeadingSpace(t *testing.T) {
+	svc, show := scopedScrapeService(t, "")
+	root := filepath.Dir(show)
+	const name = " poster.jpg"
+	mustWrite(t, filepath.Join(root, name), "a")
+	mustWrite(t, filepath.Join(root, "poster.jpg"), "other")
+	u, err := url.Parse(posterURLFromRel(1, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := svc.OpenArtwork(t.Context(), 1, u.Query().Get("rel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() != 1 {
+		t.Fatalf("海报路径首空格丢失: %v, %v", info, err)
+	}
+}
+
 func TestScrapeNoWorkSetsProgressFlag(t *testing.T) {
 	svc, show := scopedScrapeService(t, "http://127.0.0.1:1")
 	root := filepath.Dir(show)
@@ -60,6 +82,21 @@ func TestScrapeNoWorkSetsProgressFlag(t *testing.T) {
 	}
 }
 
+func registerTestArtifacts(t *testing.T, svc *Service, taskID int64, key, dir string, paths ...string) {
+	t.Helper()
+	w := scrapeWrites{}
+	for _, path := range paths {
+		digest, err := fileDigest(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w[path] = digest
+	}
+	if err := svc.artifacts(workGroup{taskID: taskID, relKey: key, absDir: dir}).update(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClearMatchKeepsUnrelatedMetadata(t *testing.T) {
 	svc, show := scopedScrapeService(t, "")
 	remove := []string{"A.nfo", "tvshow.nfo", "poster.jpg", "clearlogo.png", "season01-poster.jpg",
@@ -71,6 +108,9 @@ func TestClearMatchKeepsUnrelatedMetadata(t *testing.T) {
 		path := filepath.Join(show, name)
 		mustMkdir(t, filepath.Dir(path))
 		mustWrite(t, path, "原文件")
+	}
+	for _, name := range append(remove, "Season 02/S02E01.nfo") {
+		registerTestArtifacts(t, svc, 1, "系列", show, filepath.Join(show, name))
 	}
 	_, err := svc.MarkNormal(t.Context(), MarkNormalRequest{StrmTaskID: 1, ItemID: pathToItemID("系列"), ClearMatch: true})
 	if err != nil {
@@ -91,12 +131,74 @@ func TestClearMatchKeepsUnrelatedMetadata(t *testing.T) {
 func TestClearMatchKeepsFlatWorksWithSamePrefix(t *testing.T) {
 	svc, show := scopedScrapeService(t, "")
 	root := filepath.Dir(show)
-	for _, name := range []string{"A.strm", "A-poster.jpg", "A-续集.strm", "A-续集-poster.jpg"} {
+	for _, name := range []string{"A.strm", "A.jpg", "A-poster.jpg", "A-续集.strm", "A-续集-poster.jpg"} {
 		mustWrite(t, filepath.Join(root, name), "x")
 	}
+	registerTestArtifacts(t, svc, 1, "A.strm", root, filepath.Join(root, "A-poster.jpg"))
 	_, err := svc.MarkNormal(t.Context(), MarkNormalRequest{StrmTaskID: 1, ItemID: pathToItemID("A.strm"), ClearMatch: true})
 	if err != nil || fileExists(filepath.Join(root, "A-poster.jpg")) || !fileExists(filepath.Join(root, "A-续集-poster.jpg")) {
 		t.Fatalf("扁平作品海报清理范围不正确：%v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "A.jpg")); err != nil || string(data) != "x" {
+		t.Fatalf("用户同名海报被改动：%q，%v", data, err)
+	}
+}
+
+func TestClearMatchAfterScrapeAndRestart(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "TMDB 海报")
+	}))
+	defer server.Close()
+	for _, userNFO := range []bool{false, true} {
+		t.Run(fmt.Sprintf("已有用户NFO=%t", userNFO), func(t *testing.T) {
+			svc, show := scopedScrapeService(t, server.URL)
+			root := filepath.Dir(show)
+			mustWrite(t, filepath.Join(root, "A.strm"), "/movie")
+			nfo := filepath.Join(root, "A.nfo")
+			if userNFO {
+				mustWrite(t, nfo, "<movie><title>用户标题</title></movie>")
+			}
+			_, g, err := svc.resolveWork(t.Context(), 1, pathToItemID("A.strm"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := tmdbInfo{TMDBID: "123", Title: "A", MediaType: MediaTypeMovie, PosterPath: "/poster.jpg"}
+			for _, rating := range []float64{0, 8, 9} {
+				info.Rating = rating
+				if _, err := svc.writeMatchedOpts(t.Context(), svc.newTMDBClient(), g, info, false, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var written workNFO
+			if !readDetailNFO(os.DirFS(root), filepath.Base(nfo), &written) || workDetailRating(written) != 8 {
+				t.Fatal("未覆盖已有 NFO 补评分的路径")
+			}
+			poster := filepath.Join(root, "A-poster.jpg")
+			if !userNFO {
+				mustWrite(t, poster, "自选海报")
+			}
+			restarted := New(Options{Strm: svc.strm, StrmDir: svc.strmDir, DataDir: svc.dataDir})
+			if _, err := restarted.ListItems(t.Context(), 1, ItemListQuery{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := restarted.MarkNormal(t.Context(), MarkNormalRequest{StrmTaskID: 1, ItemID: pathToItemID("A.strm"), ClearMatch: true}); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(poster); !userNFO {
+				if err != nil || string(data) != "自选海报" {
+					t.Fatalf("替换后的海报被改动：%q，%v", data, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("未清理刮削器生成的海报：%v", err)
+			}
+			if data, err := os.ReadFile(nfo); userNFO {
+				if err != nil || !strings.Contains(string(data), "用户标题") {
+					t.Fatalf("补评分后误删了用户 NFO：%q，%v", data, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("重建索引后未清理刮削器生成的 NFO：%v", err)
+			}
+		})
 	}
 }
 
@@ -106,6 +208,7 @@ func TestClearMatchKeepsPosterSharedWithAnotherFlatWork(t *testing.T) {
 	for _, name := range []string{"A.strm", "A-poster.strm", "A-poster.jpg", "A-poster.nfo"} {
 		mustWrite(t, filepath.Join(root, name), "x")
 	}
+	registerTestArtifacts(t, svc, 1, "A-poster.strm", root, filepath.Join(root, "A-poster.nfo"), filepath.Join(root, "A-poster.jpg"))
 	_, err := svc.MarkNormal(t.Context(), MarkNormalRequest{StrmTaskID: 1, ItemID: pathToItemID("A-poster.strm"), ClearMatch: true})
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +230,7 @@ func TestClearMatchKeepsSharedPosterOnCaseInsensitiveVolume(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "A-POSTER.JPG")); err != nil {
 		t.Skip("当前文件系统区分大小写")
 	}
+	registerTestArtifacts(t, svc, 1, "A-POSTER.strm", root, filepath.Join(root, "A-POSTER.jpg"))
 	_, err := svc.MarkNormal(t.Context(), MarkNormalRequest{StrmTaskID: 1, ItemID: pathToItemID("A-POSTER.strm"), ClearMatch: true})
 	if err != nil {
 		t.Fatal(err)
@@ -162,8 +266,8 @@ func TestScrapeExcludesSeasonBeforeGrouping(t *testing.T) {
 		t.Fatalf("索引集数未遵循排除范围：%+v，%v", index, err)
 	}
 	detail, err := svc.GetWorkDetail(t.Context(), 1, itemID, nil)
-	if err != nil || len(detail.Seasons) != 1 || detail.Seasons[0].Number != 1 {
-		t.Fatalf("详情包含排除季：%+v，%v", detail, err)
+	if err != nil || detail.Item.ID != itemID || len(detail.Seasons) != 1 || detail.Seasons[0].Number != 1 {
+		t.Fatalf("详情作品或分季不符合当前范围：%+v，%v", detail, err)
 	}
 
 	files := []string{"season%s-poster.jpg", "Season %s/season.nfo", "Season %s/poster.jpg", "Season %s/S%[1]sE01.nfo"}

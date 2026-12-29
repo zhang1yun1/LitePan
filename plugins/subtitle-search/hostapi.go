@@ -152,7 +152,7 @@ func (e pluginEnv) readRangeOnce(ctx context.Context, accountID int64, fileID st
 	request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
 	response, err := e.httpClient.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("Range 读取失败：%w", err)
+		return nil, fmt.Errorf("range 读取失败：%w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusPartialContent {
@@ -160,10 +160,10 @@ func (e pluginEnv) readRangeOnce(ctx context.Context, accountID int64, fileID st
 	}
 	data, err := readBody(response.Body, length+1)
 	if err != nil {
-		return nil, errors.New("Range 内容读取失败")
+		return nil, errors.New("range 内容读取失败")
 	}
 	if int64(len(data)) != length {
-		return nil, errors.New("Range 内容长度不完整")
+		return nil, errors.New("range 内容长度不完整")
 	}
 	return data, nil
 }

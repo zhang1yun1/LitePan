@@ -29,10 +29,7 @@ func isQuickTaskID(id string) bool {
 }
 
 func (s *Service) CreateQuickTask(task *domain.MediaOrganizeTask, sourceParentID *string, directToTarget bool) (*domain.MediaOrganizeTask, error) {
-	if err := s.validateTaskForSave(task); err != nil {
-		return nil, err
-	}
-	cfg, err := s.loadTaskConfig(task)
+	cfg, err := s.validateTaskForSave(task)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +98,8 @@ func (s *Service) pruneQuickTasksLocked() {
 
 func (s *Service) removeQuickTaskLocked(id string) {
 	delete(s.quickTasks, id)
+	delete(s.runVersions, id)
+	delete(s.runOutcomes, id)
 	delete(s.taskLogs, id)
 	delete(s.taskProgress, id)
 	delete(s.stopRequests, id)

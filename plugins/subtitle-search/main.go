@@ -151,33 +151,14 @@ func searchAction(ctx context.Context, env pluginEnv, input map[string]any) (*to
 	queryCtx, cancel := context.WithTimeout(ctx, 95*time.Second)
 	defer cancel()
 
-	var shooterHash, thunderCID string
-	var shooterErr, thunderErr error
-	needShooter := contains(sources, "shooter")
+	var thunderCID string
+	var thunderErr error
 	needThunder := contains(sources, "thunder")
 	needAssrt := contains(sources, "assrt")
-	if needShooter || needThunder {
-		done := make(chan struct{}, 2)
-		if needShooter {
-			go func() {
-				shooterHash, shooterErr = computeShooterHash(queryCtx, env, accountID, fileID, file.Size)
-				done <- struct{}{}
-			}()
-		}
-		if needThunder {
-			go func() {
-				thunderCID, thunderErr = computeThunderCID(queryCtx, env, accountID, fileID, file.Size)
-				done <- struct{}{}
-			}()
-		}
-		for index := 0; index < (boolInt(needShooter) + boolInt(needThunder)); index++ {
-			<-done
-		}
+	if needThunder {
+		thunderCID, thunderErr = computeThunderCID(queryCtx, env, accountID, fileID, file.Size)
 		if thunderErr != nil {
 			fmt.Fprintf(os.Stderr, "subtitle-search: thunder CID sample unavailable: %v\n", thunderErr)
-		}
-		if shooterErr != nil {
-			fmt.Fprintf(os.Stderr, "subtitle-search: shooter hash sample unavailable: %v\n", shooterErr)
 		}
 	}
 
@@ -187,7 +168,7 @@ func searchAction(ctx context.Context, env pluginEnv, input map[string]any) (*to
 		err  error
 	}
 	var allCandidates []candidate
-	searchCh := make(chan sourceResult, 3)
+	searchCh := make(chan sourceResult, 2)
 	pending := 0
 	if needThunder {
 		pending++
@@ -195,20 +176,6 @@ func searchAction(ctx context.Context, env pluginEnv, input map[string]any) (*to
 			list, err := searchThunder(queryCtx, env, query, thunderCID)
 			searchCh <- sourceResult{key: "thunder", list: list, err: err}
 		}()
-	}
-	if needShooter {
-		if shooterErr != nil {
-			statusBySource["shooter"] = sourceStatus{
-				Key: "shooter", Label: "射手", Status: "skipped",
-				Message: "未能取得可用的文件哈希，已跳过：" + errorText(shooterErr),
-			}
-		} else {
-			pending++
-			go func() {
-				list, err := searchShooter(queryCtx, env, shooterHash, file.Name)
-				searchCh <- sourceResult{key: "shooter", list: list, err: err}
-			}()
-		}
 	}
 	if needAssrt {
 		if assrtToken == "" {
@@ -284,7 +251,7 @@ func saveAction(ctx context.Context, env pluginEnv, input map[string]any) (*tool
 	if accountID <= 0 {
 		return nil, errors.New("account_id 必须是正整数")
 	}
-	parentID := textValue(input["parent_id"])
+	parentID, _ := input["parent_id"].(string)
 	filename, err := validateSubtitleFilename(textValue(input["filename"]))
 	if err != nil {
 		return nil, err
@@ -317,7 +284,7 @@ func sourceList(value any) ([]string, error) {
 	for _, item := range raw {
 		key, _ := item.(string)
 		key = strings.TrimSpace(key)
-		if key == "thunder" || key == "shooter" || key == "assrt" {
+		if key == "thunder" || key == "assrt" {
 			if !contains(sources, key) {
 				sources = append(sources, key)
 			}
@@ -336,13 +303,6 @@ func contains(list []string, value string) bool {
 		}
 	}
 	return false
-}
-
-func boolInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
 }
 
 func errorText(err error) string {
@@ -364,8 +324,8 @@ func fileInput(input map[string]any) (int64, string, error) {
 	if accountID <= 0 {
 		return 0, "", errors.New("account_id 必须是正整数")
 	}
-	fileID := textValue(input["file_id"])
-	if fileID == "" {
+	fileID, _ := input["file_id"].(string)
+	if strings.TrimSpace(fileID) == "" {
 		return 0, "", errors.New("缺少 file_id")
 	}
 	return accountID, fileID, nil

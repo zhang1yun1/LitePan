@@ -5,6 +5,7 @@
   "version": "1.0",
   "description": "根据文件名和媒体信息，从迅雷字幕（默认）与 ASSRT（需 Token）查找字幕候选，确认后保存到视频同目录。",
   "ui": "ui/index.html",
+  "ui_hide_title": true,
   "api_version": 1,
   "permissions": [
     "accounts.read",

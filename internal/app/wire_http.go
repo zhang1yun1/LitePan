@@ -1,10 +1,8 @@
 package app
 
 import (
-	"context"
 	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -18,9 +16,7 @@ import (
 	"litepan/internal/config"
 	"litepan/internal/logx"
 	"litepan/internal/notification"
-	"litepan/internal/plugin"
 	"litepan/internal/settings"
-	"litepan/internal/spacecleanup"
 )
 
 func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core *coreBundle, svc *servicesBundle, onRestart func()) (*http.Server, error) {
@@ -54,78 +50,16 @@ func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core
 	if err != nil {
 		return nil, err
 	}
-	pluginSvc, err := plugin.New(plugin.Options{
-		RootDir:    filepath.Join(cfg.DataDir, "plugins"),
-		APIBaseURL: pluginAPIBaseURL(cfg.ListenAddr),
-		Log:        logs.For(logx.ModuleSystem),
-	})
-	if err != nil {
-		return nil, err
-	}
-	spaceCleanupSvc, err := spacecleanup.New(spacecleanup.Options{
-		DataDir:           cfg.DataDir,
-		StrmDir:           cfg.StrmDir,
-		DBPath:            cfg.DBPath,
-		StrmTasks:         st.store.StrmTasks,
-		Cache:             core.cache,
-		DB:                st.db,
-		Logs:              logs,
-		UploadActivePaths: svc.uploads.ActiveTempPaths,
-		OfflineTempRoots:  svc.offlineDownloads.BuiltinTempRoots,
-		OfflineActivePaths: func(ctx context.Context) []string {
-			return svc.offlineDownloads.ActiveBuiltinTempPaths(ctx)
-		},
-		BackupTempScan: func(ctx context.Context, minAge time.Duration) ([]spacecleanup.ExternalTempEntry, error) {
-			candidates, scanErr := backupRestoreSvc.OrphanTempCandidates(ctx, minAge)
-			if scanErr != nil {
-				return nil, scanErr
-			}
-			out := make([]spacecleanup.ExternalTempEntry, 0, len(candidates))
-			for _, candidate := range candidates {
-				out = append(out, spacecleanup.ExternalTempEntry{
-					Path:       candidate.Path,
-					SizeBytes:  candidate.SizeBytes,
-					FileCount:  candidate.FileCount,
-					DirCount:   candidate.DirCount,
-					ModifiedAt: candidate.ModifiedAt,
-				})
-			}
-			return out, nil
-		},
-		BackupTempClean: backupRestoreSvc.CleanupOrphanTempCandidates,
-		FuseCacheStats: func(ctx context.Context) (spacecleanup.FuseStats, error) {
-			if svc.fuseReadCache == nil {
-				return spacecleanup.FuseStats{}, nil
-			}
-			stats, statsErr := svc.fuseReadCache.Stats(ctx)
-			return spacecleanup.FuseStats{UsedBytes: stats.UsedBytes, Blocks: stats.BlockCount}, statsErr
-		},
-		ClearFuseCache: func(ctx context.Context) error {
-			if svc.fuseReadCache == nil {
-				return nil
-			}
-			return svc.fuseReadCache.ClearAll(ctx)
-		},
-		AfterMetadataClear: func() {
-			core.listHits.Reset()
-			svc.playback.InvalidateAll()
-			if st.settings.Bool(settings.KeyCachePersistenceEnabled) {
-				_ = core.cache.SaveSnapshot(cacheDir(cfg.DataDir))
-			} else {
-				_ = core.cache.RemoveSnapshot(cacheDir(cfg.DataDir))
-			}
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
+	localResourcesSvc := newLocalResourcesService(cfg, logs, st, core, svc, backupRestoreSvc)
 	router := api.NewRouter(api.Deps{
+		AvailableDrivers:  core.drivers.ListAvailable,
 		Logs:              logs,
 		AccountSvc:        svc.account,
 		AccountProfile:    svc.accountProfile,
 		Accounts:          st.store.Accounts,
 		Configs:           st.store.Configs,
 		Settings:          st.settings,
+		Secret:            core.secret,
 		Cache:             core.cache,
 		ListHitTracker:    core.listHits,
 		Files:             svc.files,
@@ -154,8 +88,8 @@ func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core
 		Notifications:     notifySvc,
 		Announcement:      announcement.New(announcement.DefaultURL),
 		BackupRestore:     backupRestoreSvc,
-		SpaceCleanup:      spaceCleanupSvc,
-		Plugins:           pluginSvc,
+		Plugins:           core.plugins,
+		LocalResources:    localResourcesSvc,
 		DataDir:           cfg.DataDir,
 		StrmDir:           cfg.StrmDir,
 		OnSettingsUpdated: cacheSettingsHook(core.cache, st.settings, cfg.DataDir),
@@ -170,17 +104,17 @@ func wireHTTPServer(cfg config.Config, logs *logx.Manager, st *storeBundle, core
 }
 
 func pluginAPIBaseURL(listenAddr string) string {
-	addr := strings.TrimSpace(listenAddr)
-	if addr == "" {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || port == "" {
 		return "http://127.0.0.1:5211"
 	}
-	if _, port, err := net.SplitHostPort(addr); err == nil && port != "" {
-		return "http://127.0.0.1:" + port
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
 	}
-	if strings.HasPrefix(addr, ":") {
-		return "http://127.0.0.1" + addr
-	}
-	return "http://127.0.0.1:5211"
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func cacheSettingsHook(cacheSvc *cache.Service, settingsSvc *settings.Service, dataDir string) func(map[string]string) {

@@ -94,39 +94,27 @@ func (e *Executor) remapPathPrefix(oldPrefix, newPrefix string) {
 	}
 }
 
-func (e *Executor) safeMoveSingle(fileID, targetParentID, sourceParentID, sourceNameHint string) error {
-	nameHint := sourceNameHint
-	if nameHint == "" {
-		nameHint = pathBasename(fileID)
-	}
-	var lastErr error
-	if err := e.files.MoveFiles(e.ctx, e.accountID, []string{fileID}, targetParentID, sourceParentID); err != nil {
-		lastErr = err
-	} else {
-		e.invalidateDirCache(sourceParentID)
-		e.invalidateDirCache(targetParentID)
-		return nil
-	}
-
-	time.Sleep(verifyAfterMoveDelay)
+func (e *Executor) safeMoveSingle(fileID, targetParentID, sourceParentID string) error {
+	opErr := e.files.MoveFiles(e.ctx, e.accountID, []string{fileID}, targetParentID, sourceParentID)
 	e.invalidateDirCache(sourceParentID)
 	e.invalidateDirCache(targetParentID)
-
+	if opErr == nil {
+		return nil
+	}
+	time.Sleep(verifyAfterMoveDelay)
 	lookupID := fileID
 	if isPathFileID(fileID) {
+		// 同名旧文件也会有相同的目标路径，必须先确认源已移走。
+		if src, err := e.findItemInDir(sourceParentID, fileID, "", ""); err != nil || src != nil {
+			return opErr
+		}
 		lookupID = movedPathID(fileID, targetParentID)
 	}
-	if item, err := e.findItemInDir(targetParentID, lookupID, nameHint, ""); err == nil && item != nil {
+	if item, err := e.findItemInDir(targetParentID, lookupID, "", ""); err == nil && item != nil && !item.IsDir {
 		e.log("[执行] 移动报错但实际已成功（已二次确认）")
 		return nil
 	}
-	if item, err := e.findItemInDir(sourceParentID, fileID, nameHint, ""); err != nil || item == nil {
-		e.log(fmt.Sprintf("[执行] 移动后源/目标都找不到，按失败处理: %s", fileID))
-	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return fmt.Errorf("移动失败")
+	return opErr
 }
 
 func (e *Executor) renameWithVerify(fileID, newName, parentID, beforeName string) error {
@@ -136,17 +124,12 @@ func (e *Executor) renameWithVerify(fileID, newName, parentID, beforeName string
 			renameID = current.ID
 		}
 	}
-	var lastErr error
-	if err := e.files.RenameFile(e.ctx, e.accountID, renameID, newName, parentID); err != nil {
-		lastErr = err
-	} else {
-		e.invalidateDirCache(parentID)
+	opErr := e.files.RenameFile(e.ctx, e.accountID, renameID, newName, parentID)
+	e.invalidateDirCache(parentID)
+	if opErr == nil {
 		return nil
 	}
-
 	time.Sleep(verifyAfterMoveDelay)
-	e.invalidateDirCache(parentID)
-
 	lookupID := renameID
 	if isPathFileID(renameID) {
 		lookupID = renamedPathID(renameID, newName)
@@ -155,10 +138,7 @@ func (e *Executor) renameWithVerify(fileID, newName, parentID, beforeName string
 		e.log(fmt.Sprintf("[执行] 改名报错但实际已成功（已二次确认）：%s → %s", beforeName, newName))
 		return nil
 	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return fmt.Errorf("重命名失败")
+	return opErr
 }
 
 func (e *Executor) isMetadataFile(name string) bool {

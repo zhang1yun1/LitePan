@@ -80,3 +80,17 @@ func TestScheduleOnceAfterDowntimeQueuesOnlyOnce(t *testing.T) {
 		t.Fatalf("补跑后不应在下一轮重复入队，实际队列长度 %d", got)
 	}
 }
+
+func TestScheduleOnceSkipsEventRules(t *testing.T) {
+	due := time.Now().Add(-time.Hour)
+	for _, trigger := range []string{domain.AutomationTriggerWebhook, domain.AutomationTriggerOfflineDownload, domain.AutomationTriggerOrganizeCompleted, domain.AutomationTriggerStrmUpdated} {
+		rules := newAutomationRuleRepo(&domain.AutomationRule{ID: 1, Status: domain.AutomationStatusRunning, TriggerType: trigger, NextRunAt: due})
+		s := New(Options{Rules: rules, Runs: &automationRunRepo{}})
+		s.runningRuleID = 99
+		s.scheduleOnce(t.Context())
+		stored, err := rules.Get(t.Context(), 1)
+		if err != nil || !stored.NextRunAt.Equal(due) || len(s.pendingRuns) != 0 {
+			t.Errorf("事件规则 %s 不应被定时器推进或入队：%+v，%v", trigger, stored, err)
+		}
+	}
+}

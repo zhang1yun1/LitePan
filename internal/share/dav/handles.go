@@ -75,7 +75,6 @@ type uploadHandle struct {
 	accountID int64
 	parentID  string
 	fileName  string
-	tmpPath   string
 	file      *os.File
 	release   func()
 	closed    bool

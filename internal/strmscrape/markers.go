@@ -1,6 +1,7 @@
 package strmscrape
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -131,10 +132,26 @@ func clearManualComplete(g workGroup) {
 }
 
 // 清除错误匹配只处理读写逻辑能明确归属到本作品的文件。换媒体类型时也清理旧类型的 NFO。
-func clearScrapedMetadata(g workGroup) error {
+func (s *Service) clearScrapedMetadata(ctx context.Context, g workGroup) error {
+	repo := s.artifacts(g)
+	owned, err := repo.list(ctx)
+	if err != nil {
+		return err
+	}
 	paths := scrapedMetadataPaths(g)
-	protected, protectedFiles := otherFlatWorkMetadataPaths(g)
+	protected, protectedFiles, err := otherFlatWorkMetadataPaths(g)
+	if err != nil {
+		return err
+	}
+	forget := scrapeWrites{}
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if owned[path] == "" {
+			continue
+		}
+		forget[path] = ""
 		if _, ok := protected[path]; ok {
 			continue
 		}
@@ -158,9 +175,19 @@ func clearScrapedMetadata(g workGroup) error {
 		if sameProtectedFile {
 			continue
 		}
+		digest, err := fileDigest(path)
+		if err != nil {
+			return err
+		}
+		if digest != owned[path] {
+			continue
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+	}
+	if err := repo.update(ctx, forget); err != nil {
+		return err
 	}
 	clearPendingMarker(g)
 	return nil
@@ -186,13 +213,13 @@ func scrapedMetadataPaths(g workGroup) []string {
 }
 
 // 扁平作品的 A-poster.jpg 同时也是 A.strm 的标准海报，清理任一方都不能删除共享候选路径。
-func otherFlatWorkMetadataPaths(g workGroup) (map[string]struct{}, []os.FileInfo) {
+func otherFlatWorkMetadataPaths(g workGroup) (map[string]struct{}, []os.FileInfo, error) {
 	if g.flatFile == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	entries, err := os.ReadDir(g.absDir)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 	protected := make(map[string]struct{})
 	var protectedFiles []os.FileInfo
@@ -212,7 +239,7 @@ func otherFlatWorkMetadataPaths(g workGroup) (map[string]struct{}, []os.FileInfo
 			}
 		}
 	}
-	return protected, protectedFiles
+	return protected, protectedFiles, nil
 }
 
 func writePendingState(g workGroup, st scrapeState) error {

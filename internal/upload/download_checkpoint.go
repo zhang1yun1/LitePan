@@ -63,11 +63,6 @@ func (v crossTransferSourceVersion) matches(current crossTransferSourceVersion) 
 }
 
 // 并发 WriteAt 会产生空洞，恢复时只信任已落盘的连续断点。
-func crossTransferResumeOffset(path string) (int64, error) {
-	checkpoint, err := loadCrossTransferCheckpoint(path)
-	return checkpoint.Offset, err
-}
-
 func loadCrossTransferCheckpoint(path string) (crossTransferCheckpointData, error) {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
@@ -105,10 +100,6 @@ func parseCrossTransferCheckpoint(data []byte) (crossTransferCheckpointData, boo
 		return crossTransferCheckpointData{}, false
 	}
 	return crossTransferCheckpointData{Offset: offset}, true
-}
-
-func saveCrossTransferCheckpoint(file *os.File, offset int64) error {
-	return saveCrossTransferCheckpointVersion(file, offset, crossTransferSourceVersion{})
 }
 
 func saveCrossTransferCheckpointVersion(file *os.File, offset int64, version crossTransferSourceVersion) error {

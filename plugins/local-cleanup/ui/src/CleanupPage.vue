@@ -10,8 +10,8 @@ import {
   type CleanupRisk,
   type CleanupScanReport,
 } from "./types";
-import { hostConfirm, hostToast, notifyHostHeight, requestHostAPI, setHostBusy } from "./bridge";
-import { clearCoverDraft, loadCoverDraft, summarizeCoverDraft, type CoverDraftSummary } from "../../../cover-extract/ui/src/persistence";
+import { hostConfirm, hostToast, notifyHostHeight, notifyHostReady, requestHostTool, setHostBusy } from "./bridge";
+import { clearCoverDraft, loadCoverDraft, summarizeCoverDraft, type CoverDraftSummary } from "../../../internal/coverdraft/persistence";
 
 const POSTER_DRAFT_ITEM_ID = "browser:cover-extract-draft";
 let posterDraftSummary: CoverDraftSummary | null = null;
@@ -45,19 +45,21 @@ const scanError = ref("");
 const selected = ref(new Set<string>());
 const expanded = ref(new Set<string>());
 const lastResult = ref<CleanupResult | null>(null);
+const SCAN_LOADING_MIN_MS = 500;
 
 function hostErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
-const cleanupApi = {
-  scan: () => requestHostAPI<CleanupScanReport>("/api/open/v1/cleanup/scan", "POST"),
-  execute: (scanId: string, itemIds: string[]) =>
-    requestHostAPI<CleanupResult>("/api/open/v1/cleanup/execute", "POST", {
-      scan_id: scanId,
-      item_ids: itemIds,
-    }),
-};
+interface CleanupToolData {
+  report?: CleanupScanReport;
+  result?: CleanupResult;
+}
+
+async function runCleanupTool<T>(input: Record<string, unknown>): Promise<T | undefined> {
+  const result = await requestHostTool<T>("cleanup", input);
+  return result.data;
+}
 
 function attachPosterDraft(report: CleanupScanReport, summary: CoverDraftSummary | null): CleanupScanReport {
   posterDraftSummary = summary && (summary.videos > 0 || summary.frames > 0) ? summary : null;
@@ -117,6 +119,7 @@ function emptyCleanupResult(): CleanupResult {
 
 const allItems = computed(() => report.value?.groups.flatMap((group) => group.items) ?? []);
 const selectedItems = computed(() => allItems.value.filter((item) => selected.value.has(item.id)));
+const allSelected = computed(() => allItems.value.length > 0 && selectedItems.value.length === allItems.value.length);
 const recommendedItems = computed(() => allItems.value.filter((item) => item.default_selected));
 const selectedDiskBytes = computed(() => selectedItems.value.reduce((sum, item) => sum + item.size_bytes, 0));
 const selectedMemoryBytes = computed(() => selectedItems.value.reduce((sum, item) => sum + (item.memory_bytes ?? 0), 0));
@@ -230,6 +233,10 @@ function toggleGroup(group: CleanupGroup) {
   toggleItems(group.items);
 }
 
+function toggleAll() {
+  replaceSelected(allSelected.value ? new Set() : new Set(allItems.value.map((item) => item.id)));
+}
+
 function toggleExpanded(key: string) {
   const next = new Set(expanded.value);
   if (next.has(key)) next.delete(key);
@@ -303,13 +310,16 @@ function recommendedText() {
 }
 
 async function scan() {
+  const startedAt = performance.now();
   scanning.value = true;
   scanError.value = "";
   report.value = null;
   expanded.value = new Set();
   replaceSelected(new Set());
   try {
-    const data = await cleanupApi.scan();
+    const pluginData = await runCleanupTool<CleanupToolData>({ action: "scan" });
+    if (!pluginData?.report) throw new Error("插件清理扫描没有返回结果");
+    const data = pluginData.report;
     let summary: CoverDraftSummary | null = null;
     try {
       const draft = await loadCoverDraft<unknown>();
@@ -331,9 +341,12 @@ async function scan() {
       ),
     );
   } catch (error) {
+    report.value = null;
     scanError.value = hostErrorMessage(error, "本地垃圾扫描失败");
     hostToast("error", scanError.value);
   } finally {
+    const remaining = SCAN_LOADING_MIN_MS - (performance.now() - startedAt);
+    if (remaining > 0) await new Promise((resolve) => window.setTimeout(resolve, remaining));
     scanning.value = false;
   }
 }
@@ -361,10 +374,11 @@ async function executeCleanup() {
   try {
     const itemIds = [...selected.value];
     const browserDraftSelected = itemIds.includes(POSTER_DRAFT_ITEM_ID);
-    const hostIds = itemIds.filter((id) => id !== POSTER_DRAFT_ITEM_ID);
-    const result = hostIds.length > 0
-      ? await cleanupApi.execute(report.value.scan_id, hostIds)
-      : emptyCleanupResult();
+    const pluginIds = itemIds.filter((id) => id !== POSTER_DRAFT_ITEM_ID);
+    const pluginData = pluginIds.length > 0
+      ? await runCleanupTool<CleanupToolData>({ action: "cleanup", item_ids: pluginIds })
+      : undefined;
+    const result = pluginData?.result ?? emptyCleanupResult();
     if (browserDraftSelected) {
       try {
         await clearCoverDraft();
@@ -403,16 +417,30 @@ async function executeCleanup() {
   }
 }
 
+let readySent = false;
 let resizeObserver: ResizeObserver | null = null;
-function sendHeight() {
+function pageHeight() {
   const root = document.getElementById("app");
-  notifyHostHeight(root ? root.scrollHeight : document.documentElement.scrollHeight);
+  return root ? root.scrollHeight : document.documentElement.scrollHeight;
+}
+function sendReady() {
+  if (readySent) return;
+  readySent = true;
+  const height = pageHeight();
+  notifyHostHeight(height);
+  notifyHostReady(height);
+}
+
+function sendHeight() {
+  if (!readySent) return;
+  notifyHostHeight(pageHeight());
 }
 
 onMounted(() => {
   resizeObserver = new ResizeObserver(sendHeight);
   resizeObserver.observe(document.getElementById("app") || document.body);
   window.addEventListener("resize", sendHeight);
+  requestAnimationFrame(sendReady);
   void scan();
 });
 
@@ -426,7 +454,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="cleanup-ui">
     <div class="cleanup-ui__body">
-      <div v-if="scanning && !report" class="cleanup-loading">
+      <div v-if="scanning" class="cleanup-loading">
         <span class="cleanup-spinner" />
         <strong>正在检查 LitePan 本地数据…</strong>
         <small>只扫描本地目录和缓存，不会访问网盘</small>
@@ -478,7 +506,7 @@ onBeforeUnmount(() => {
                 <small>{{ group.description }}</small>
               </span>
               <button type="button" @click="toggleGroup(group.source)">
-                {{ selectionState(group.source.items) === "all" ? "取消全选" : "全部选择" }}
+                {{ selectionState(group.source.items) === "all" ? "取消本组" : "选择本组" }}
               </button>
             </header>
 
@@ -531,7 +559,15 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <footer class="cleanup-ui__footer">
-
+        <button
+          v-if="allItems.length"
+          type="button"
+          class="cleanup-select-all"
+          :disabled="cleaning || scanning"
+          @click="toggleAll"
+        >
+          {{ allSelected ? "取消全选" : `全选 ${allItems.length} 项` }}
+        </button>
         <span class="cleanup-selected">
           已选 {{ selectedDisplayCount }} 类 · {{ selectedItems.length }} 项
           <template v-if="selectedDiskBytes > 0"> · {{ formatSize(selectedDiskBytes) }}</template>
@@ -774,6 +810,19 @@ onBeforeUnmount(() => {
 
 .cleanup-empty__icon--warn { color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--surface)); }
 .cleanup-selected { margin-right: auto; align-self: center; font-size: 12px; color: var(--text-muted); }
+.cleanup-select-all {
+  flex: none;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cleanup-select-all:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 8%, transparent); }
+.cleanup-select-all:disabled { cursor: not-allowed; opacity: .5; }
 
 @media (max-width: 760px) {
   .cleanup-hero { grid-template-columns: auto 1fr; gap: 13px; padding: 14px; }

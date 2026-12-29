@@ -7,8 +7,10 @@
   "ui": "ui/index.html",
   "api_version": 1,
   "permissions": [
-    "cleanup.scan",
-    "cleanup.execute"
+    "local-resources.read",
+    "local-resources.delete",
+    "caches.invalidate",
+    "databases.maintenance"
   ],
   "executables": {
     "darwin-arm64": "bin/darwin-arm64/local-cleanup",
@@ -21,7 +23,7 @@
       "id": "cleanup",
       "name": "开始扫描",
       "description": "打开垃圾清理界面",
-      "timeout_seconds": 30
+      "timeout_seconds": 120
     }
   ]
 }

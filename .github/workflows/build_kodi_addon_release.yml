@@ -36,8 +36,9 @@ jobs:
           else
             echo "New updates detected (${NEW_COMMITS_COUNT} commits, or manually triggered). Merging upstream code..."
             if ! git merge upstream/main --no-edit -X theirs --allow-unrelated-histories; then
-              echo "Merge encountered conflicts, aborting merge to preserve local files..."
+              echo "::error::合并上游代码发生冲突，请手动解决冲突后重试（已中止合并，不会错误发布旧版本）。"
               git merge --abort || true
+              exit 1
             fi
 
             # 保护本地定制的驱动可见性与注册配置，防止被 -X theirs 覆盖
@@ -70,6 +71,14 @@ jobs:
         with:
           go-version: 'stable'
 
+      - name: Setup Node.js Environment
+        if: steps.sync.outputs.has_update == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: 'web/package-lock.json'
+
       - name: Install Build Tools
         if: steps.sync.outputs.has_update == 'true'
         run: |
@@ -83,6 +92,14 @@ jobs:
             git add go.mod go.sum drivers/
             git commit -m "chore(ci): tidy go dependencies and preserve custom drivers after upstream merge"
           fi
+
+      - name: Build Web Frontend
+        if: steps.sync.outputs.has_update == 'true'
+        run: |
+          cd web
+          npm ci
+          npm run type-check
+          npm run build
 
       - name: Run Kodi Addon Build Script (Multi-Architecture)
         if: steps.sync.outputs.has_update == 'true'

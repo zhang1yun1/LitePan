@@ -71,13 +71,16 @@ compile_go() {
     echo "    编译成功: ${out_name}"
 }
 
-# 1. 自动编译前端 Web 静态资源 (npm run build)
+# 1. 自动编译前端 Web 静态资源 (internal/api/web 已退出仓库，缺失时必须构建)
 if [ -d "${ROOT_DIR}/web" ]; then
-    if [ "${SKIP_BUILD_WEB}" = "1" ] || [ "${SKIP_WEB_BUILD}" = "1" ]; then
-        echo "[1/5] 检测到 SKIP_BUILD_WEB=1，跳过前端 Web 界面重复构建..."
+    if { [ "${SKIP_BUILD_WEB}" = "1" ] || [ "${SKIP_WEB_BUILD}" = "1" ]; } && [ -f "${ROOT_DIR}/internal/api/web/index.html" ]; then
+        echo "[1/5] 检测到 SKIP_BUILD_WEB=1 且 internal/api/web 已存在，跳过前端 Web 界面重复构建..."
     else
-        echo "[1/5] 正在构建前端 Web 界面静态资源 (npm run build)..."
-        (cd "${ROOT_DIR}/web" && npm run build)
+        echo "[1/5] 正在构建前端 Web 界面静态资源 (npm run type-check && npm run build)..."
+        if [ ! -d "${ROOT_DIR}/web/node_modules" ]; then
+            (cd "${ROOT_DIR}/web" && npm ci)
+        fi
+        (cd "${ROOT_DIR}/web" && npm run type-check && npm run build)
     fi
 fi
 

@@ -367,11 +367,14 @@ func (d *cloudDir) unlinkStaging(st *stagingFile) syscall.Errno {
 	tempPath := st.tempPath
 	st.mu.Unlock()
 	if taskID != "" && uploads != nil {
-		if _, err := uploads.Delete(context.Background(), taskID, false); err != nil && d.b.deps.Log != nil {
-			d.b.deps.Log.Warn("FUSE staging unlink 取消上传任务失败",
-				"task_id", taskID,
-				"err", err,
-			)
+		if _, err := uploads.Delete(context.Background(), taskID, false); err != nil {
+			if d.b.deps.Log != nil {
+				d.b.deps.Log.Warn("FUSE staging unlink 取消上传任务失败",
+					"task_id", taskID,
+					"err", err,
+				)
+			}
+			return errnoFor(err)
 		}
 	}
 	if tempPath != "" {

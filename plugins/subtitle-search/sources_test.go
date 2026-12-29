@@ -52,28 +52,10 @@ func TestCandidateScoreAndWarning(t *testing.T) {
 	if candidateMatch(candidate{Source: "thunder", HashMatch: true}) != "CID 匹配" {
 		t.Fatal("迅雷哈希匹配文案异常")
 	}
-	if candidateMatch(candidate{Source: "shooter"}) != "文件哈希" {
-		t.Fatal("射手匹配文案异常")
-	}
 	list := []candidate{{Score: 50}, {Score: 90}, {Score: 90, HashMatch: true}}
 	sortCandidates(list)
 	if !list[0].HashMatch {
 		t.Fatalf("同分时应优先哈希命中：%+v", list[0])
-	}
-}
-
-func TestSearchShooterEmptyResponse(t *testing.T) {
-	old := shooterSearchAPI
-	defer func() { shooterSearchAPI = old }()
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = writer.Write([]byte{0xff})
-	}))
-	defer server.Close()
-	shooterSearchAPI = server.URL
-	env := pluginEnv{httpClient: server.Client()}
-	items, err := searchShooter(context.Background(), env, "hash", "movie.mkv")
-	if err != nil || len(items) != 0 {
-		t.Fatalf("射手空结果 = %v, %v", items, err)
 	}
 }
 

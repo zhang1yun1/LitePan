@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"litepan/internal/domain"
 )
@@ -134,7 +135,7 @@ func TestPluginLifecycleAndScopedToken(t *testing.T) {
 	}
 }
 
-func TestListDropsPluginWhenInstallDirDeleted(t *testing.T) {
+func TestPluginInstallDirUnavailableOrDeleted(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("测试脚本依赖 /bin/sh")
 	}
@@ -151,8 +152,35 @@ func TestListDropsPluginWhenInstallDirDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := svc.installs["test-plugin"].Token
-	if err := os.RemoveAll(filepath.Join(root, "test-plugin")); err != nil {
+	// 用普通文件挡住版本目录，模拟无法访问，避免依赖测试进程的文件权限。
+	parent := filepath.Join(root, "test-plugin")
+	if err := os.Rename(parent, parent+".saved"); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Authenticate(token); err == nil || svc.IsEnabled("test-plugin") {
+		t.Fatal("安装目录不可访问时仍可使用插件")
+	}
+	svc.List()
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(parent+".saved", parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Authenticate(token); err != nil {
+		t.Fatalf("目录恢复后插件不可用：%v", err)
+	}
+	if err := os.RemoveAll(parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Authenticate("other-key"); err == nil || svc.installs["test-plugin"] == nil {
+		t.Fatal("无关密钥不应触发插件清理")
+	}
+	if _, err := svc.Authenticate(token); err == nil {
+		t.Fatal("删除安装目录后、未调用 List 前旧 token 仍可使用")
 	}
 	if got := svc.List(); len(got) != 0 {
 		t.Fatalf("删除安装目录后列表仍有插件：%+v", got)
@@ -209,6 +237,34 @@ func TestValidateManifestFileFilter(t *testing.T) {
 	}
 }
 
+func TestStageCleansExpiredPackages(t *testing.T) {
+	svc, err := New(Options{RootDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := testPluginZip(t, testPluginManifest(), pluginTestScript(), nil)
+	stage := func() string {
+		t.Helper()
+		preview, err := svc.Stage(bytes.NewReader(pkg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(svc.root, ".staging", preview.UploadID+".lpp")
+	}
+	expired, pending := stage(), stage()
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(expired, old, old); err != nil {
+		t.Fatal(err)
+	}
+	stage()
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Errorf("过期暂存包未删除，错误 %v", err)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Errorf("应保留仍在确认期的暂存包，错误 %v", err)
+	}
+}
+
 func TestPluginRejectsUnsafePackage(t *testing.T) {
 	svc, err := New(Options{RootDir: t.TempDir()})
 	if err != nil {
@@ -219,7 +275,7 @@ func TestPluginRejectsUnsafePackage(t *testing.T) {
 		t.Fatal("路径穿越的插件包不应通过校验")
 	}
 	manifest := testPluginManifest()
-	manifest.Permissions = append(manifest.Permissions, "files.write")
+	manifest.Permissions = append(manifest.Permissions, "files.nonexistent")
 	raw, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -285,9 +341,9 @@ func TestPluginStyleValidation(t *testing.T) {
 	}
 }
 
-func TestValidateManifestAllowsCleanupScopes(t *testing.T) {
+func TestValidateManifestAllowsResourceScopes(t *testing.T) {
 	manifest := testPluginManifest()
-	manifest.Permissions = []string{"cleanup.scan", "cleanup.execute", "files.stream", "files.upload", "local-upload.read", "local-upload.write"}
+	manifest.Permissions = []string{"local-resources.read", "local-resources.delete", "caches.invalidate", "databases.maintenance", "files.read", "files.stream", "files.upload", "files.write", "files.delete", "local-upload.read", "local-upload.write"}
 	if err := ValidateManifest(manifest); err != nil {
 		t.Fatalf("plugin scopes should be valid: %v", err)
 	}
@@ -314,10 +370,29 @@ func TestPluginUIEntryValidation(t *testing.T) {
 	}
 }
 
+func TestValidateManifestUISize(t *testing.T) {
+	for _, size := range []string{"sm", "md", "lg", "xl"} {
+		manifest := testPluginManifest()
+		manifest.UI = "ui/index.html"
+		manifest.UISize = size
+		if err := ValidateManifest(manifest); err != nil {
+			t.Fatalf("ui_size %q rejected: %v", size, err)
+		}
+	}
+	manifest := testPluginManifest()
+	manifest.UI = "ui/index.html"
+	manifest.UISize = "huge"
+	if err := ValidateManifest(manifest); err == nil {
+		t.Fatal("invalid ui_size should be rejected")
+	}
+}
+
 func TestPluginUIRoundTripAndFileAccess(t *testing.T) {
 	manifest := testPluginManifest()
 	manifest.UI = "ui/index.html"
 	manifest.UIBare = true
+	manifest.UISize = "md"
+	manifest.UIHideTitle = true
 	ui, assets := "<html>cleanup</html>", "console.log('cleanup')"
 	pkg := testPluginZip(t, manifest, pluginTestScript(), map[string]string{
 		"ui/index.html":    ui,
@@ -340,6 +415,12 @@ func TestPluginUIRoundTripAndFileAccess(t *testing.T) {
 	}
 	if !view.UIBare {
 		t.Fatal("view.ui_bare should round-trip")
+	}
+	if view.UISize != "md" {
+		t.Fatalf("view.ui_size = %q", view.UISize)
+	}
+	if !view.UIHideTitle {
+		t.Fatal("view.ui_hide_title should round-trip")
 	}
 	got, err := svc.UIFile("test-plugin", "ui/assets/app.js")
 	if err != nil || string(got) != assets {
@@ -426,5 +507,17 @@ func TestPluginLogoValidation(t *testing.T) {
 	}
 	if _, err := svc.Stage(bytes.NewReader(pkg)); err == nil {
 		t.Fatal("invalid logo should be rejected")
+	}
+}
+
+func TestValidateToolInputOptionalAccountCanBeOmitted(t *testing.T) {
+	tool := Tool{ID: "optional-account", Inputs: []InputField{{
+		Key: "account_id", Label: "账号", Type: "account", Required: false,
+	}}}
+	if err := validateToolInput(tool, map[string]any{}); err != nil {
+		t.Fatalf("可选账号留空应允许提交：%v", err)
+	}
+	if err := validateToolInput(tool, map[string]any{"account_id": float64(0)}); err == nil {
+		t.Fatal("显式提交非法账号 0 仍应拒绝")
 	}
 }

@@ -72,15 +72,15 @@ func (e *Executor) collectMetadataFollowers() map[string][]metadataFollower {
 			continue
 		}
 		oldBase := strings.TrimSpace(fmt.Sprint(entry["old_base"]))
-		newBase := fmt.Sprint(entry["new_base"])
+		newBase, _ := rules.SplitBasename(depend.TargetName)
 		sourceDirID := metaStr(entry, "source_dir_id")
 		metaExts := metaExtSet(entry["meta_exts"])
 		if strings.TrimSpace(sourceDirID) == "" || oldBase == "" || strings.TrimSpace(newBase) == "" || len(metaExts) == 0 {
 			continue
 		}
-		targetID := metaStr(depend.Metadata, "_resolved_target_parent_id")
+		targetID := e.resolveRef(depend.TargetParentID)
 		if targetID == "" {
-			targetID = e.resolveRef(depend.TargetParentID)
+			continue
 		}
 		matchBases := moplan.CoerceStringSlice(entry["match_bases"])
 		if len(matchBases) == 0 {
@@ -236,14 +236,18 @@ func matchMetadataFollowers(
 	var renameOnly []metadataRelocation
 	moveGroups := map[string][]metadataRelocation{}
 	for _, follower := range followers {
-		for _, match := range findMetaFiles(items, follower.matchBases, follower.extensions, follower.episodeToken, claimed) {
-			relocation := metadataRelocation{
-				id:      match.item.ID,
-				oldName: match.item.Name,
-				newName: computeMetaNewName(match.item.Name, match.prefix, follower.newBase),
+		for _, item := range items {
+			if _, taken := claimed[item.ID]; item.IsDir || taken {
+				continue
 			}
+			prefix := rules.MatchMetaFilePrefix(item.Name, follower.matchBases, follower.extensions, follower.episodeToken)
+			if prefix == "" {
+				continue
+			}
+			claimed[item.ID] = struct{}{}
+			relocation := metadataRelocation{id: item.ID, oldName: item.Name, newName: follower.newBase + item.Name[len(prefix):]}
 			target := follower.targetParentID
-			if target != "" && target != sourceDirID {
+			if target != sourceDirID {
 				moveGroups[target] = append(moveGroups[target], relocation)
 			} else {
 				renameOnly = append(renameOnly, relocation)
@@ -258,23 +262,39 @@ func (e *Executor) moveMetadataFollowers(sourceDirID, targetParentID string, tri
 	for _, triple := range triples {
 		ids = append(ids, triple.id)
 	}
-	if err := e.files.MoveFiles(e.ctx, e.accountID, ids, targetParentID, sourceDirID); err != nil {
-		e.log(fmt.Sprintf("[执行] 元数据批量搬运异常: %v", err))
-		for _, triple := range triples {
-			if moveErr := e.files.MoveFiles(e.ctx, e.accountID, []string{triple.id}, targetParentID, sourceDirID); moveErr != nil {
-				e.log(fmt.Sprintf("[执行] 元数据移动失败 %s: %v", triple.oldName, moveErr))
-			}
-		}
-	}
+	moveErr := e.files.MoveFiles(e.ctx, e.accountID, ids, targetParentID, sourceDirID)
 	e.invalidateDirCache(sourceDirID)
 	e.invalidateDirCache(targetParentID)
+	var left []domain.FileItem
+	if moveErr != nil {
+		e.log(fmt.Sprintf("[执行] 元数据批量搬运异常: %v", moveErr))
+		var err error
+		left, err = e.listDir(sourceDirID, true)
+		if err != nil {
+			e.log(fmt.Sprintf("[执行] 无法复核元数据源目录: %v", err))
+			return
+		}
+		defer e.invalidateDirCache(sourceDirID)
+	}
 	for _, triple := range triples {
+		if findItem(left, triple.id, "", "") != nil {
+			if err := e.files.MoveFiles(e.ctx, e.accountID, []string{triple.id}, targetParentID, sourceDirID); err != nil {
+				e.log(fmt.Sprintf("[执行] 元数据移动失败 %s: %v", triple.oldName, err))
+				continue
+			}
+			e.invalidateDirCache(targetParentID)
+		}
 		if triple.oldName == triple.newName {
 			continue
 		}
 		renameID := triple.id
-		if current, err := e.findItemInDir(targetParentID, triple.id, triple.oldName, triple.newName); err == nil && current != nil {
-			renameID = current.ID
+		if isPathFileID(renameID) {
+			renameID = movedPathID(renameID, targetParentID)
+		}
+		current, err := e.findItemInDir(targetParentID, renameID, "", "")
+		if err != nil || current == nil || current.IsDir || current.Name != triple.oldName {
+			e.log(fmt.Sprintf("[执行] 未确认元数据已移入，跳过改名: %s", triple.oldName))
+			continue
 		}
 		if err := e.renameMetaFile(renameID, triple.oldName, triple.newName, targetParentID); err != nil {
 			e.log(fmt.Sprintf("[执行] 元数据重命名失败 %s: %v", triple.oldName, err))
@@ -292,39 +312,10 @@ func metaExtSet(raw any) map[string]struct{} {
 	return out
 }
 
-func computeMetaNewName(oldName, matchedPrefix, newBase string) string {
-	return newBase + oldName[len(matchedPrefix):]
-}
-
 func (e *Executor) renameMetaFile(fileID, oldName, newName, parentID string) error {
-	if oldName == newName {
-		return nil
-	}
 	if err := e.files.RenameFile(e.ctx, e.accountID, fileID, newName, parentID); err != nil {
 		return err
 	}
 	e.log(fmt.Sprintf("[执行] 元数据: %s → %s", oldName, newName))
 	return nil
-}
-
-type metaMatch struct {
-	item   domain.FileItem
-	prefix string
-}
-
-func findMetaFiles(items []domain.FileItem, matchBases []string, metaExts map[string]struct{}, episodeToken string, claimed map[string]struct{}) []metaMatch {
-	out := make([]metaMatch, 0)
-	for _, item := range items {
-		if item.IsDir {
-			continue
-		}
-		if _, ok := claimed[item.ID]; ok {
-			continue
-		}
-		if prefix := rules.MatchMetaFilePrefix(item.Name, matchBases, metaExts, episodeToken); prefix != "" {
-			claimed[item.ID] = struct{}{}
-			out = append(out, metaMatch{item: item, prefix: prefix})
-		}
-	}
-	return out
 }

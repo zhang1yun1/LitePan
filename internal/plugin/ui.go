@@ -12,8 +12,8 @@ import (
 
 // UISessionToken 让管理员页面用该插件自己的权限调用 Open API，token 不下发给插件页面。
 func (s *Service) UISessionToken(pluginID string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	record, ok := s.installs[pluginID]
 	if !ok {
 		return "", domain.Errorf(domain.CodeNotFound, "插件不存在")
@@ -21,8 +21,8 @@ func (s *Service) UISessionToken(pluginID string) (string, error) {
 	if record.Manifest.UI == "" {
 		return "", domain.Errorf(domain.CodeValidation, "该插件没有自定义界面")
 	}
-	if !record.Enabled {
-		return "", domain.Errorf(domain.CodePermissionDenied, "插件已停用")
+	if err := s.checkAccess(record); err != nil {
+		return "", err
 	}
 	return record.Token, nil
 }

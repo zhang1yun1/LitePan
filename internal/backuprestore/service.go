@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"litepan/internal/adminauth"
 	"litepan/internal/domain"
 	"litepan/internal/store"
 )
@@ -28,13 +29,24 @@ const (
 	maxPasswordBytes       = 256
 )
 
+// adminTwoFactorKeys 不写入备份；任何恢复都清除目标环境中的 2FA，由用户重新开启。
+var adminTwoFactorKeys = []string{
+	adminauth.KeyAdminTwoFactorEnabled,
+	adminauth.KeyAdminTwoFactorSecret,
+	adminauth.KeyAdminTwoFactorRecoveryCodes,
+}
+
 var neverRestoreConfigKeys = map[string]struct{}{
-	"admin_temp_password_hash":          {},
-	"admin_temp_password_expires_at":    {},
-	"admin_temp_password_last_reset_at": {},
-	"admin_session_generation":          {},
-	"log_error_ack_at":                  {},
-	"strm_token":                        {},
+	"admin_temp_password_hash":               {},
+	"admin_temp_password_expires_at":         {},
+	"admin_temp_password_last_reset_at":      {},
+	"admin_session_generation":               {},
+	"log_error_ack_at":                       {},
+	"strm_token":                             {},
+	"strm_retired_token_hashes":              {},
+	adminauth.KeyAdminTwoFactorEnabled:       {},
+	adminauth.KeyAdminTwoFactorSecret:        {},
+	adminauth.KeyAdminTwoFactorRecoveryCodes: {},
 }
 
 var adminCredentialKeys = []string{"admin_username", "admin_password"}
@@ -209,6 +221,9 @@ func (s *Service) buildFullSources(ctx context.Context, workDir string, payload 
 		return nil, payload, domain.Wrap(domain.CodeInternal, err)
 	}
 	if err := rawDB.SanitizePortableBackup(ctx); err != nil {
+		return nil, payload, domain.Wrap(domain.CodeInternal, err)
+	}
+	if err := rawDB.ReplaceConfigs(ctx, adminTwoFactorKeys, nil); err != nil {
 		return nil, payload, domain.Wrap(domain.CodeInternal, err)
 	}
 	counts, err := rawDB.BackupCounts(ctx)
@@ -429,6 +444,7 @@ func (s *Service) prepareFullDatabase(ctx context.Context, stageDir string, rest
 		"admin_temp_password_last_reset_at",
 		"admin_session_generation",
 	}
+	remove = append(remove, adminTwoFactorKeys...)
 	values := map[string]string{}
 	if restoreAdmin {
 		values["admin_session_generation"] = randomHex(16)

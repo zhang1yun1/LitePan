@@ -28,7 +28,7 @@ export interface AutomationRule extends AutomationRuleInput {
   last_run_status?: string;
   last_run_message?: string;
   is_running?: boolean;
-  running_step?: Record<string, unknown>;
+  running_step?: { index: number; name: string; type: string };
   created_at?: string;
   updated_at?: string;
 }

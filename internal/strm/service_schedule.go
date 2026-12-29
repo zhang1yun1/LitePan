@@ -81,7 +81,7 @@ func (s *Service) queuedTasks(tasks []*domain.StrmTask, now time.Time) []*domain
 			continue
 		}
 		_, queued := s.waitingRuns[task.ID]
-		if !pending && !queued && !s.dirtyAccounts[task.AccountID] && !task.LastScan.IsZero() && now.Sub(task.LastScan) < time.Duration(s.effectiveScanIntervalMinutes(task))*time.Minute {
+		if !pending && !queued && !s.dirtyAccounts[task.AccountID] && !task.LastScan.IsZero() && now.Sub(task.LastScan) < time.Duration(s.effectiveScanIntervalMinutes())*time.Minute {
 			continue
 		}
 		s.enqueueRunLocked(task)
@@ -187,13 +187,11 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 		}
 
 		_ = s.updateScanPersist(task.ID, domain.StrmScanPatch{
-			Status:       domain.StrmStatusRunning,
-			PausedReason: "",
-			ErrorMessage: "",
+			Status: domain.StrmStatusRunning,
 		})
 		token, err := s.ensureToken(ctx)
 		if err != nil {
-			audit.finish(ScanResult{}, err)
+			audit.finish(scanPatchAfterRun(err, ScanResult{}), nil)
 			s.log.Error("STRM 任务令牌准备失败",
 				"task_id", task.ID,
 				"task_name", task.Name,
@@ -232,8 +230,8 @@ func (s *Service) runTaskAsync(task *domain.StrmTask) {
 			recordChange:   recordChange,
 			forceFullScope: !task.InitialScanDone && runMode == domain.StrmRunModeAuto,
 		}, runMode)
-		audit.finish(result, err)
 		patch := scanPatchAfterRun(err, result)
+		audit.finish(patch, result.Failures)
 		patch.LastScan = time.Now()
 		patch.InitialScanDone = !task.InitialScanDone && result.fullScope &&
 			patch.LastScanStatus == "ok" && ctx.Err() == nil

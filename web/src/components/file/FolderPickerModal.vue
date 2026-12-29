@@ -107,11 +107,10 @@ function updateAccountScrollState() {
   const maxScroll = horizontal
     ? Math.max(0, el.scrollWidth - el.clientWidth)
     : Math.max(0, el.scrollHeight - el.clientHeight);
+  const offset = horizontal ? el.scrollLeft : el.scrollTop;
   accountListScrollable.value = maxScroll > 2;
-  accountListAtTop.value = horizontal ? el.scrollLeft <= 2 : el.scrollTop <= 2;
-  accountListAtBottom.value = horizontal
-    ? el.scrollLeft >= maxScroll - 2
-    : el.scrollTop >= maxScroll - 2;
+  accountListAtTop.value = offset <= 2;
+  accountListAtBottom.value = offset >= maxScroll - 2;
 }
 
 function scrollAccountList(direction: -1 | 1, smooth = true) {
@@ -122,7 +121,6 @@ function scrollAccountList(direction: -1 | 1, smooth = true) {
     ...(horizontal ? { left: direction * 180 } : { top: direction * 64 }),
     behavior: smooth ? "smooth" : "auto",
   });
-  window.setTimeout(updateAccountScrollState, smooth ? 180 : 0);
 }
 
 function stopAccountScroll() {
@@ -373,7 +371,7 @@ const selectorLoader = computed(() => {
           :account-id="selAccount"
           :title="title"
           :confirm-text="confirmText"
-          :show-close="selectFile || !selectableAccount || !compactAccounts"
+          :show-close="!selectableAccount || !compactAccounts"
           :excluded-folder-ids="excludedFolderIds"
           :allow-create-folder="allowCreateFolder"
           :show-refresh="showRefresh"

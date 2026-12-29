@@ -14,99 +14,117 @@ import (
 )
 
 const (
-	ProbeTimeout      = 10 * time.Second
-	ProbeMaxRedirects = 5
+	RequestTimeout      = 10 * time.Second
+	RequestMaxRedirects = 5
 )
 
-type ProbeAttempt struct {
-	Method    string `json:"method"`
-	Status    int    `json:"status,omitempty"`
-	ElapsedMS int64  `json:"elapsed_ms"`
-	OK        bool   `json:"ok"`
-	Error     string `json:"error,omitempty"`
+// Description 是一次播放解析的安全描述：只给插件判定所需的事实，不返回直链、签名、Cookie 或请求头。
+type Description struct {
+	FileID         string `json:"file_id"`
+	FileName       string `json:"file_name,omitempty"`
+	FileSize       int64  `json:"file_size,omitempty"`
+	PlaybackAction string `json:"playback_action"`
+	ForceProxy     bool   `json:"force_proxy,omitempty"`
+	TargetHost     string `json:"target_host,omitempty"`
+	NeedsRequest   bool   `json:"needs_request"`
+	// DefaultUserAgent 是驱动要求的 UA；驱动没给时是本次请求的 UA。
+	DefaultUserAgent string `json:"default_user_agent,omitempty"`
 }
 
-type ProbeHTTP struct {
-	Attempted     bool           `json:"attempted"`
-	OK            bool           `json:"ok"`
-	Method        string         `json:"method,omitempty"`
-	Status        int            `json:"status,omitempty"`
-	ElapsedMS     int64          `json:"elapsed_ms,omitempty"`
-	ContentType   string         `json:"content_type,omitempty"`
-	ContentLength int64          `json:"content_length,omitempty"`
-	ContentRange  string         `json:"content_range,omitempty"`
-	AcceptRanges  string         `json:"accept_ranges,omitempty"`
-	Error         string         `json:"error,omitempty"`
-	Attempts      []ProbeAttempt `json:"attempts,omitempty"`
+// RequestResult 是一次受控上游请求的结果。错误只给稳定的错误码，文案由插件生成。
+type RequestResult struct {
+	Attempted     bool   `json:"attempted"`
+	OK            bool   `json:"ok"`
+	Method        string `json:"method,omitempty"`
+	Status        int    `json:"status,omitempty"`
+	ElapsedMS     int64  `json:"elapsed_ms,omitempty"`
+	ContentType   string `json:"content_type,omitempty"`
+	ContentLength int64  `json:"content_length,omitempty"`
+	ContentRange  string `json:"content_range,omitempty"`
+	AcceptRanges  string `json:"accept_ranges,omitempty"`
+	ErrorCode     string `json:"error_code,omitempty"`
 }
 
-type ProbeResult struct {
-	OK             bool      `json:"ok"`
-	FileID         string    `json:"file_id"`
-	FileName       string    `json:"file_name,omitempty"`
-	FileSize       int64     `json:"file_size,omitempty"`
-	PlaybackAction string    `json:"playback_action"`
-	Reason         string    `json:"reason"`
-	TargetHost     string    `json:"target_host,omitempty"`
-	Probe          ProbeHTTP `json:"probe"`
-}
+const (
+	RequestErrorTimeout             = "timeout"
+	RequestErrorCanceled            = "canceled"
+	RequestErrorTooManyRedirects    = "too_many_redirects"
+	RequestErrorUnsupportedRedirect = "unsupported_redirect"
+	RequestErrorInvalidRequest      = "invalid_request"
+	RequestErrorNetwork             = "network"
+)
 
-// Probe 解析一次播放地址并做只读探测；不改变正常播放路由，也不缓存探测结果。
-func (s *Service) Probe(ctx context.Context, accountID int64, fileID, ua string) (ProbeResult, error) {
+// Describe 返回当前播放解析的受控描述，不发起额外网络请求。
+func (s *Service) Describe(ctx context.Context, accountID int64, fileID, ua string) (Description, error) {
 	res, err := s.Resolve(ctx, accountID, fileID, ua, false, true)
 	if err != nil {
-		return ProbeResult{}, err
+		return Description{}, err
 	}
 	if res.File.IsDir {
-		return ProbeResult{}, domain.Errorf(domain.CodeValidation, "不能探测目录")
+		return Description{}, domain.Errorf(domain.CodeValidation, "不能探测目录")
 	}
+	out := Description{FileID: fileID, FileName: res.File.Name, FileSize: res.File.Size, PlaybackAction: "proxy"}
 	if res.Link.LocalPath != "" {
-		return ProbeResult{
-			OK:             true,
-			FileID:         fileID,
-			FileName:       res.File.Name,
-			FileSize:       res.File.Size,
-			PlaybackAction: "local",
-			Reason:         "内容位于本机文件，直接本地读取",
-		}, nil
+		out.PlaybackAction = "local"
+		return out, nil
 	}
-	action := PickAction(res.Mode, res.Link, Intent{})
-	result := ProbeResult{
-		FileID:         fileID,
-		FileName:       res.File.Name,
-		FileSize:       res.File.Size,
-		PlaybackAction: "proxy",
+	if PickAction(res.Mode, res.Link, Intent{}) == ActionRedirect {
+		out.PlaybackAction = "redirect"
 	}
-	switch action {
-	case ActionRedirect:
-		result.PlaybackAction = "redirect"
-		result.Reason = "当前播放会 302 跳转到上游直链"
-	default:
-		if res.Link.ForceProxy {
-			result.Reason = "链接标记为只能经 LitePan 代理"
-		} else {
-			result.Reason = "当前播放会经 LitePan Range 代理"
-		}
-	}
+	out.ForceProxy = res.Link.ForceProxy
 	if strings.TrimSpace(res.Link.URL) == "" {
-		result.OK = true
-		return result, nil
+		return out, nil
 	}
+	out.NeedsRequest = true
 	if parsed, parseErr := url.Parse(res.Link.URL); parseErr == nil {
-		result.TargetHost = parsed.Host
+		out.TargetHost = parsed.Host
 	}
-	result.Probe = s.probeLink(ctx, res.Link, ua)
-	result.OK = result.Probe.OK
-	return result, nil
+	out.DefaultUserAgent = strings.TrimSpace(res.Link.Headers.Get("User-Agent"))
+	if out.DefaultUserAgent == "" {
+		out.DefaultUserAgent = strings.TrimSpace(ua)
+	}
+	return out, nil
 }
 
-func (s *Service) probeLink(ctx context.Context, link domain.DownloadInfo, ua string) ProbeHTTP {
-	probeCtx, cancel := context.WithTimeout(ctx, ProbeTimeout)
-	defer cancel()
+// Request 对按账号+文件解析出的目标发一次受限请求：HEAD，或 GET 且 Range 只能是 bytes=0-0。
+// 插件只能用这两种方法得到状态/头摘要，不能指定 URL、Header，也不能读取响应体。
+func (s *Service) Request(ctx context.Context, accountID int64, fileID, ua, method, rangeHeader string, overrideUserAgent bool) (RequestResult, error) {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	rangeHeader = strings.TrimSpace(rangeHeader)
+	switch method {
+	case http.MethodHead:
+		if rangeHeader != "" {
+			return RequestResult{}, domain.Errorf(domain.CodeValidation, "HEAD 请求不能带 Range")
+		}
+	case http.MethodGet:
+		if rangeHeader != "bytes=0-0" {
+			return RequestResult{}, domain.Errorf(domain.CodeValidation, "GET 探测只支持 Range: bytes=0-0")
+		}
+	default:
+		return RequestResult{}, domain.Errorf(domain.CodeValidation, "method 只能是 HEAD 或 GET")
+	}
+	res, err := s.Resolve(ctx, accountID, fileID, ua, false, true)
+	if err != nil {
+		return RequestResult{}, err
+	}
+	if res.File.IsDir {
+		return RequestResult{}, domain.Errorf(domain.CodeValidation, "不能探测目录")
+	}
+	if res.Link.LocalPath != "" {
+		return RequestResult{}, domain.Errorf(domain.CodeValidation, "本地文件无需 HTTP 请求")
+	}
+	if strings.TrimSpace(res.Link.URL) == "" {
+		return RequestResult{}, domain.Errorf(domain.CodeValidation, "没有可探测的上游地址")
+	}
+	return s.requestLink(ctx, res.Link, ua, method, rangeHeader, overrideUserAgent), nil
+}
 
+func (s *Service) requestLink(ctx context.Context, link domain.DownloadInfo, ua, method, rangeHeader string, overrideUserAgent bool) RequestResult {
+	probeCtx, cancel := context.WithTimeout(ctx, RequestTimeout)
+	defer cancel()
 	client := *s.upstreamClient(link)
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) > ProbeMaxRedirects {
+		if len(via) > RequestMaxRedirects {
 			return errTooManyRedirects
 		}
 		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
@@ -114,56 +132,18 @@ func (s *Service) probeLink(ctx context.Context, link domain.DownloadInfo, ua st
 		}
 		return stripRedirectReferer(req, via)
 	}
-	out := ProbeHTTP{Attempted: true}
-	head, err, elapsed := s.probeRequest(probeCtx, &client, http.MethodHead, link, ua, "")
-	out.Attempts = append(out.Attempts, attemptOf(http.MethodHead, head, err, elapsed))
-	if err == nil && head != nil && head.StatusCode >= 200 && head.StatusCode < 300 {
-		fillProbe(&out, head)
-		return out
-	}
-	if err == nil && head != nil && (head.StatusCode == http.StatusMethodNotAllowed || head.StatusCode == http.StatusNotImplemented) {
-		get, getErr, getElapsed := s.probeRequest(probeCtx, &client, http.MethodGet, link, ua, "bytes=0-0")
-		out.Attempts = append(out.Attempts, attemptOf(http.MethodGet, get, getErr, getElapsed))
-		if getErr == nil && get != nil && get.StatusCode >= 200 && get.StatusCode < 300 {
-			fillProbe(&out, get)
-			return out
-		}
-		out.Error = "探测请求未成功"
-		if getErr != nil {
-			out.Error = probeErrorText(getErr)
-		} else if get != nil {
-			out.Status = get.StatusCode
-			out.Method = http.MethodGet
-		}
-		return out
-	}
-	out.Error = probeErrorText(err)
-	if head != nil {
-		out.Status = head.StatusCode
-		out.Method = http.MethodHead
-		out.ElapsedMS = out.Attempts[0].ElapsedMS
-	}
-	return out
-}
-
-var (
-	errTooManyRedirects    = errors.New("too many redirects")
-	errUnsupportedRedirect = errors.New("unsupported redirect scheme")
-	errProbeRequestBuild   = errors.New("bad probe request")
-)
-
-func (s *Service) probeRequest(ctx context.Context, client *http.Client, method string, link domain.DownloadInfo, ua, rangeHeader string) (*http.Response, error, int64) {
 	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, method, link.URL, nil)
+	req, err := http.NewRequestWithContext(probeCtx, method, link.URL, nil)
 	if err != nil {
-		return nil, errProbeRequestBuild, time.Since(start).Milliseconds()
+		return RequestResult{Attempted: true, Method: method, ElapsedMS: time.Since(start).Milliseconds(), ErrorCode: RequestErrorInvalidRequest}
 	}
 	for key, values := range link.Headers {
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
 	}
-	if strings.TrimSpace(ua) != "" {
+	// 驱动可能已经按自身要求设置 UA（如夸克下载必须用客户端 UA）；仅用户显式要求覆盖时才替换。
+	if (overrideUserAgent || req.Header.Get("User-Agent") == "") && strings.TrimSpace(ua) != "" {
 		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept-Encoding", "identity")
@@ -174,61 +154,52 @@ func (s *Service) probeRequest(ctx context.Context, client *http.Client, method 
 		req.Header.Del("Range")
 	}
 	resp, err := client.Do(req)
+	elapsed := time.Since(start).Milliseconds()
 	if err != nil {
-		return nil, err, time.Since(start).Milliseconds()
+		result := RequestResult{Attempted: true, Method: method, ElapsedMS: elapsed, ErrorCode: requestErrorCode(err)}
+		if resp != nil {
+			result.Status = resp.StatusCode
+		}
+		return result
 	}
 	if method == http.MethodGet {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 	}
 	_ = resp.Body.Close()
-	return resp, nil, time.Since(start).Milliseconds()
+	result := RequestResult{Attempted: true, Method: method, Status: resp.StatusCode, ElapsedMS: elapsed, OK: resp.StatusCode >= 200 && resp.StatusCode < 300}
+	if result.OK {
+		result.ContentType = resp.Header.Get("Content-Type")
+		result.ContentLength = resp.ContentLength
+		result.ContentRange = resp.Header.Get("Content-Range")
+		result.AcceptRanges = resp.Header.Get("Accept-Ranges")
+	}
+	return result
 }
 
-func fillProbe(out *ProbeHTTP, resp *http.Response) {
-	out.OK = true
-	out.Method = out.Attempts[len(out.Attempts)-1].Method
-	out.Status = resp.StatusCode
-	out.ElapsedMS = out.Attempts[len(out.Attempts)-1].ElapsedMS
-	out.ContentLength = resp.ContentLength
-	out.ContentRange = resp.Header.Get("Content-Range")
-	out.AcceptRanges = resp.Header.Get("Accept-Ranges")
-	out.ContentType = resp.Header.Get("Content-Type")
-	out.Error = ""
-}
+var (
+	errTooManyRedirects    = errors.New("too many redirects")
+	errUnsupportedRedirect = errors.New("unsupported redirect scheme")
+)
 
-func attemptOf(method string, resp *http.Response, err error, elapsed int64) ProbeAttempt {
-	attempt := ProbeAttempt{
-		Method: method, ElapsedMS: elapsed,
-		OK: err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300,
-	}
-	if resp != nil {
-		attempt.Status = resp.StatusCode
-	}
-	if err != nil {
-		attempt.Error = probeErrorText(err)
-	}
-	return attempt
-}
-
-func probeErrorText(err error) string {
+func requestErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "探测超时"
+		return RequestErrorTimeout
 	}
 	if errors.Is(err, context.Canceled) {
-		return "探测已取消"
+		return RequestErrorCanceled
 	}
 	if errors.Is(err, errTooManyRedirects) {
-		return "重定向次数过多"
+		return RequestErrorTooManyRedirects
 	}
 	if errors.Is(err, errUnsupportedRedirect) {
-		return "不支持的跳转协议"
+		return RequestErrorUnsupportedRedirect
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return "探测超时"
+		return RequestErrorTimeout
 	}
-	return "网络请求失败"
+	return RequestErrorNetwork
 }

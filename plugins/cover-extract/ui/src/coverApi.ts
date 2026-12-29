@@ -90,9 +90,7 @@ export const coverExtractApi = {
     manual_path: "",
     auto_download_available: false,
   }),
-  setEnabled: async (enabled: boolean): Promise<CoverRuntime> => ({
-    enabled, ready: true, manual_path: "", auto_download_available: false,
-  }),
+
   download: async (): Promise<CoverRuntime> => ({
     enabled: true, ready: true, manual_path: "", auto_download_available: false,
   }),

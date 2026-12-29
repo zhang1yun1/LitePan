@@ -35,7 +35,7 @@ func (s *Server) serveMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	overwrite := r.Header.Get("Overwrite") == "T"
+	overwrite := r.Header.Get("Overwrite") != "F"
 	created := false
 	if _, err := s.fs.Stat(ctx, dst); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {

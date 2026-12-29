@@ -54,7 +54,7 @@ func (s *Service) runRule(queued queuedRun) {
 	if queued.strmUpdated != nil && !matchesStrmUpdated(rule, *queued.strmUpdated) {
 		return
 	}
-	actions := prepareActions(decodeActions(rule.Actions))
+	actions := decodeActions(rule.Actions)
 	run := &domain.AutomationRun{
 		RuleID:        id,
 		TriggerSource: triggerSource,
@@ -77,7 +77,7 @@ func (s *Service) runRule(queued queuedRun) {
 		if ctx.Err() != nil {
 			break
 		}
-		name := actionDisplayName(action.RuleAction)
+		name := actionDisplayName(action)
 		step := map[string]any{
 			"index":     i,
 			"type":      action.Type,
@@ -95,6 +95,11 @@ func (s *Service) runRule(queued queuedRun) {
 			}
 			ok, _ := step["success"].(bool)
 			previousSuccess = ok
+			// 是否继续按步骤策略判断，整条规则仍保留已经发生的异常。
+			if step["status"] == "partial" && status == domain.AutomationRunSuccess {
+				status = domain.AutomationRunPartial
+				message = fmt.Sprintf("第 %d 步「%s」部分完成", i+1, name)
+			}
 			if step["status"] == "failed" {
 				status = domain.AutomationRunFailed
 				if msg := strings.TrimSpace(anyString(step["message"])); msg != "" {
@@ -126,16 +131,16 @@ func (s *Service) runRule(queued queuedRun) {
 	}
 }
 
-func (s *Service) executeAction(ctx context.Context, action preparedAction, following []preparedAction) map[string]any {
+func (s *Service) executeAction(ctx context.Context, action RuleAction, following []RuleAction) map[string]any {
 	switch action.Type {
 	case domain.AutomationActionCacheClear:
 		return s.runCacheClear(ctx, following)
 	case domain.AutomationActionDelay:
 		return s.runDelay(ctx, parseDelaySeconds(action.Params))
 	case domain.AutomationActionOrganize:
-		return s.runOrganize(ctx, action.organize)
+		return s.runOrganize(ctx, parseOrganizeActionParams(action.Params))
 	case domain.AutomationActionStrm:
-		return s.runStrm(ctx, action.strm)
+		return s.runStrm(ctx, parseStrmScanParams(action.Params))
 	case domain.AutomationActionStrmScrape:
 		return s.runStrmScrape(ctx, parseStrmScrapeActionParams(action.Params))
 	case domain.AutomationActionEmbyRefresh:
@@ -153,7 +158,7 @@ func (s *Service) executeAction(ctx context.Context, action preparedAction, foll
 	}
 }
 
-func (s *Service) runCacheClear(ctx context.Context, following []preparedAction) map[string]any {
+func (s *Service) runCacheClear(ctx context.Context, following []RuleAction) map[string]any {
 	if s.files == nil {
 		return actionFailure("文件服务未就绪")
 	}
@@ -167,7 +172,7 @@ func (s *Service) runCacheClear(ctx context.Context, following []preparedAction)
 	return actionResult("success", true, fmt.Sprintf("已刷新 %d 个账号的目录缓存", len(accountIDs)), map[string]any{"account_ids": accountIDs})
 }
 
-func (s *Service) collectCacheClearAccountIDs(ctx context.Context, actions []preparedAction) []int64 {
+func (s *Service) collectCacheClearAccountIDs(ctx context.Context, actions []RuleAction) []int64 {
 	accountIDs := make([]int64, 0)
 	seen := make(map[int64]struct{})
 	addAccount := func(accountID int64) {
@@ -183,10 +188,11 @@ func (s *Service) collectCacheClearAccountIDs(ctx context.Context, actions []pre
 	for _, action := range actions {
 		switch action.Type {
 		case domain.AutomationActionOrganize:
-			if s.organize == nil || action.organize.taskID == "" {
+			taskID := parseOrganizeActionParams(action.Params).taskID
+			if s.organize == nil || taskID == "" {
 				continue
 			}
-			task, err := s.organize.GetTask(ctx, action.organize.taskID)
+			task, err := s.organize.GetTask(ctx, taskID)
 			if err != nil {
 				continue
 			}
@@ -196,10 +202,11 @@ func (s *Service) collectCacheClearAccountIDs(ctx context.Context, actions []pre
 			}
 			addAccount(accountID)
 		case domain.AutomationActionStrm:
-			if s.strm == nil || action.strm.taskID <= 0 {
+			taskID := parseStrmScanParams(action.Params).taskID
+			if s.strm == nil || taskID <= 0 {
 				continue
 			}
-			task, err := s.strm.GetTask(ctx, action.strm.taskID)
+			task, err := s.strm.GetTask(ctx, taskID)
 			if err != nil {
 				continue
 			}
@@ -250,7 +257,11 @@ func (s *Service) runOrganize(ctx context.Context, params organizeActionParams) 
 		summary = map[string]any{}
 	}
 	outcome := evaluateOrganizeAction(summary, params.maxRiskPercent, runCompleted)
-	return actionResult(ternaryStatus(outcome.success), outcome.success, outcome.message, map[string]any{
+	stepStatus := ternaryStatus(outcome.success)
+	if outcome.success && outcome.abnormalSkipped > 0 {
+		stepStatus = "partial"
+	}
+	return actionResult(stepStatus, outcome.success, outcome.message, map[string]any{
 		"task_id":          task.ID,
 		"name":             task.TaskName,
 		"summary":          summary,
@@ -275,6 +286,7 @@ type organizeActionOutcome struct {
 func evaluateOrganizeAction(summary map[string]any, maxRisk int, runCompleted bool) organizeActionOutcome {
 	total := max(0, anyInt(summary["total"]))
 	failed := max(0, anyInt(summary["failed"]))
+	scanFailed := anyInt(summary["scan_failed_dirs"])
 	skipped := max(0, anyInt(summary["skipped"]))
 	normalSkipped := max(0, anyInt(summary["normal_skipped"]))
 	abnormalSkipped := max(0, skipped-normalSkipped)
@@ -287,13 +299,15 @@ func evaluateOrganizeAction(summary map[string]any, maxRisk int, runCompleted bo
 		risk = math.Round(float64(failed+abnormalSkipped)/float64(riskTotal)*10000) / 100
 	}
 	stopped, _ := summary["stopped"].(bool)
-	success := runCompleted && !stopped && failed == 0 && risk <= float64(maxRisk)
+	success := runCompleted && !stopped && failed == 0 && scanFailed == 0 && risk <= float64(maxRisk)
 	message := "整理完成，异常比例 " + strconv.FormatFloat(risk, 'f', -1, 64) + "%"
 	switch {
 	case !runCompleted:
 		message = "整理任务未正常完成"
 	case stopped:
 		message = "整理任务已停止"
+	case scanFailed > 0:
+		message = fmt.Sprintf("整理扫描不完整，%d 个目录读取失败", scanFailed)
 	case failed > 0:
 		message = fmt.Sprintf("整理存在失败项：%d 个", failed)
 	case risk > float64(maxRisk):
@@ -329,8 +343,12 @@ func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string
 				return actionFailure("STRM 任务未正常完成")
 			}
 			success := outcome.Success
+			status := ternaryStatus(success)
 			message := "STRM 任务执行完成"
-			if !success {
+			if outcome.LastScanStatus == "partial" || outcome.LastScanStatus == "protected" {
+				status = "partial"
+				message = "STRM 任务部分完成：" + outcome.ErrorMessage
+			} else if !success {
 				if outcome.LastScanStatus == "stopped" {
 					message = "STRM 任务已停止"
 				} else if msg := strings.TrimSpace(outcome.ErrorMessage); msg != "" {
@@ -339,7 +357,7 @@ func (s *Service) runStrm(ctx context.Context, params strmScanParams) map[string
 					message = "STRM 任务执行失败"
 				}
 			}
-			return actionResult(ternaryStatus(success), success, message, map[string]any{
+			return actionResult(status, success, message, map[string]any{
 				"task_id":          task.ID,
 				"name":             task.Name,
 				"last_scan_status": outcome.LastScanStatus,
@@ -370,10 +388,13 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 	if s.strmScrape == nil {
 		return actionFailure("STRM 刮削服务未就绪")
 	}
+	if params.taskID < 0 {
+		return actionFailure("STRM 任务 ID 无效")
+	}
+	if s.strm == nil {
+		return actionFailure("STRM 服务未就绪")
+	}
 	if params.taskID > 0 {
-		if s.strm == nil {
-			return actionFailure("STRM 服务未就绪")
-		}
 		task, err := s.strm.GetTask(ctx, params.taskID)
 		if err != nil {
 			return actionFailure(err.Error())
@@ -385,10 +406,10 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 			}
 			return actionFailure(err.Error())
 		}
+		if outcome.Progress.Canceled {
+			return actionFailure("STRM 刮削已停止")
+		}
 		return strmScrapeTaskResult(outcome, params)
-	}
-	if s.strm == nil {
-		return actionFailure("STRM 服务未就绪")
 	}
 	tasks, err := s.strm.ListTasks(ctx)
 	if err != nil {
@@ -413,6 +434,24 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 		if err := ctx.Err(); err != nil {
 			return actionFailure("本地 STRM 元数据生成等待被取消")
 		}
+		// 快照之后用户可能暂停/禁用了任务，真正开始前重新确认当前状态。
+		fresh, err := s.strm.GetTask(ctx, task.ID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return actionFailure("本地 STRM 元数据生成等待被取消")
+			}
+			if appErr, ok := domain.AsAppError(err); ok && appErr.Code == domain.CodeNotFound {
+				continue
+			}
+			outcomes = append(outcomes, strmScrapeTaskOutcome{
+				TaskID: task.ID, TaskName: task.Name, Status: "failed", Message: err.Error(), RunError: err.Error(),
+			})
+			continue
+		}
+		if fresh == nil || fresh.Status != domain.StrmStatusActive || s.strm.IsTaskFileOperationBusy(task.ID) {
+			continue
+		}
+		task = fresh
 		outcome, err := s.scrapeStrmTask(ctx, task, params)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -422,6 +461,9 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 				TaskID: task.ID, TaskName: task.Name, Status: "failed", Message: err.Error(), RunError: err.Error(),
 			})
 			continue
+		}
+		if outcome.Progress.Canceled {
+			return actionFailure("STRM 刮削已停止")
 		}
 		if outcome.Progress.NoWork {
 			outcome.Status = "skipped"
@@ -433,11 +475,14 @@ func (s *Service) runStrmScrape(ctx context.Context, params strmScrapeActionPara
 		}
 		outcomes = append(outcomes, outcome)
 	}
+	if len(outcomes) == 0 {
+		return actionFailure("没有可刮削的 STRM 任务")
+	}
 	return strmScrapeAllTasksResult(outcomes, params)
 }
 
 func (s *Service) scrapeStrmTask(ctx context.Context, task *domain.StrmTask, params strmScrapeActionParams) (strmScrapeTaskOutcome, error) {
-	if err := s.startStrmScrape(ctx, strmscrape.RunRequest{
+	if err := s.strmScrape.RunAsync(ctx, strmscrape.RunRequest{
 		StrmTaskID: task.ID,
 		WriteMode:  params.writeMode,
 	}); err != nil {
@@ -454,30 +499,11 @@ func (s *Service) scrapeStrmTask(ctx context.Context, task *domain.StrmTask, par
 		}
 		select {
 		case <-ctx.Done():
+			s.strmScrape.Stop()
 			return strmScrapeTaskOutcome{}, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
-}
-
-func (s *Service) startStrmScrape(ctx context.Context, req strmscrape.RunRequest) error {
-	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		if err = s.strmScrape.RunAsync(ctx, req); err == nil {
-			return nil
-		}
-		if !strings.Contains(err.Error(), "刮削任务进行中") {
-			return err
-		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return err
 }
 
 func strmScrapeMessage(progress strmscrape.Progress, status string) string {
@@ -543,7 +569,7 @@ func strmScrapeAllTasksResult(outcomes []strmScrapeTaskOutcome, params strmScrap
 	}
 	message := fmt.Sprintf("全部 %d 个STRM任务本地元数据生成完成：成功 %d，跳过 %d", len(outcomes), succeeded, aggregate.Skipped)
 	if aggregate.Error != "" {
-		message = fmt.Sprintf("全部 %d 个STRM任务本地元数据生成失败：%s", len(outcomes), aggregate.Error)
+		message = fmt.Sprintf("%d 个STRM任务本地元数据生成未全部成功：%s", len(outcomes), aggregate.Error)
 	} else if status == "partial" {
 		message = fmt.Sprintf("全部 %d 个STRM任务本地元数据生成部分完成：成功 %d，跳过 %d，失败 %d（按设置继续联动）",
 			len(outcomes), succeeded, aggregate.Skipped, aggregate.Failed)

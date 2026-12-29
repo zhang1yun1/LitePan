@@ -15,6 +15,7 @@ import (
 
 // Manager 管理并复用静态配置未变化的驱动实例。
 type Manager struct {
+	factories      Factories
 	repo           domain.AccountRepository
 	authStates     domain.AuthStateRepository
 	settings       domain.ConfigRepository
@@ -26,6 +27,13 @@ type Manager struct {
 
 	mu        sync.Mutex
 	instances map[int64]*managedInstance
+}
+
+// SetFactories 只在启动阶段调用，早于任何驱动初始化。
+func (m *Manager) SetFactories(f Factories) { m.factories = f }
+
+func (m *Manager) ListAvailable(ctx context.Context) []DriverInfo {
+	return m.factories.ListAvailable(ctx)
 }
 
 type managedInstance struct {
@@ -121,7 +129,7 @@ func (m *Manager) get(ctx context.Context, accountID int64, allowInactive bool) 
 }
 
 func (m *Manager) buildDriver(ctx context.Context, accountID int64, acc *domain.Account, hash string) (Driver, error) {
-	drv, ok := New(acc.DriverType)
+	drv, ok := m.factories.New(acc.DriverType)
 	if !ok {
 		return nil, domain.Errorf(domain.CodeValidation, "未知驱动类型：%s", acc.DriverType)
 	}

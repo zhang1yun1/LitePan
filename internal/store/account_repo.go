@@ -35,7 +35,7 @@ func (r *accountRepo) Update(ctx context.Context, a *domain.Account) error {
 }
 
 // CreateWithAuth 在一个事务里创建账号及认证状态；认证写入失败时账号也不落库。
-func (r *accountRepo) CreateWithAuth(ctx context.Context, a *domain.Account, st *domain.AuthState) (int64, error) {
+func (r *accountRepo) CreateWithAuth(ctx context.Context, a *domain.Account, st *domain.AuthState, singleton bool) (int64, error) {
 	tx, err := r.db.write.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, wrapDB(err)
@@ -43,10 +43,15 @@ func (r *accountRepo) CreateWithAuth(ctx context.Context, a *domain.Account, st 
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO cloud_accounts(name, driver_type, config, is_active, is_default, sort_order)
-		 VALUES (?,?,?,?,?,?)`,
-		a.Name, a.DriverType, a.Config, boolToInt(a.IsActive), boolToInt(a.IsDefault), a.SortOrder)
+		 SELECT ?,?,?,?,?,? WHERE NOT ? OR NOT EXISTS (SELECT 1 FROM cloud_accounts WHERE driver_type=?)`,
+		a.Name, a.DriverType, a.Config, boolToInt(a.IsActive), boolToInt(a.IsDefault), a.SortOrder, singleton, a.DriverType)
 	if err != nil {
 		return 0, wrapDB(err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return 0, wrapDB(err)
+	} else if n == 0 {
+		return 0, domain.Errorf(domain.CodeValidation, "此类型账号只能添加一个")
 	}
 	id, err := res.LastInsertId()
 	if err != nil {

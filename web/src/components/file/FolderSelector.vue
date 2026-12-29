@@ -48,6 +48,8 @@ const props = withDefaults(
     // 不可作为目标/不可进入的目录（如正在移动的文件夹自身）。
     excludedFolderIds?: string[];
     showRefresh?: boolean;
+    // 是否显示右侧的修改时间/大小列；本地目录没有时间数据时可关闭。
+    showSecondaryColumn?: boolean;
     // 允许内联新建文件夹（移动/复制场景为 true）；loader 模式下忽略。
     allowCreateFolder?: boolean;
     // 初始定位路径（含 ID 的面包屑）；缺省从根目录开始。
@@ -81,6 +83,7 @@ const props = withDefaults(
     confirmText: "选择当前目录",
     excludedFolderIds: () => [],
     showRefresh: true,
+    showSecondaryColumn: true,
     allowCreateFolder: false,
     initialBreadcrumb: () => [],
     initialPath: "",
@@ -131,10 +134,14 @@ const favoriteMenuOpen = ref(false);
 const favoritePage = ref(0);
 const FAVORITE_PAGE_SIZE = 12;
 
-const columns: { key: FolderSortKey; label: string }[] = [
-  { key: "name", label: "名称" },
-  { key: "modified", label: "修改时间" },
-];
+const columns = computed<{ key: FolderSortKey; label: string }[]>(() => (
+  props.showSecondaryColumn
+    ? [
+        { key: "name", label: "名称" },
+        { key: "modified", label: "修改时间" },
+      ]
+    : [{ key: "name", label: "名称" }]
+));
 
 function formatFolderTimeShort(value?: string) {
   const full = formatTime(value);
@@ -200,6 +207,7 @@ const primaryActionText = computed(() => {
 });
 const tableClass = computed(() => ({
   "folder-selector__table--multi": props.multiSelect,
+  "folder-selector__table--single-column": !props.showSecondaryColumn,
 }));
 
 function clearSelection() {
@@ -767,6 +775,7 @@ watch(
 
         <div class="folder-selector__directory-panel" :class="{ 'is-shifted': favoriteMenuOpen }">
           <BreadcrumbNav :items="breadcrumb" compact @navigate="goTo" />
+          <slot name="before-list" :path="currentPath" />
           <div v-if="filterKeyword" class="folder-selector__filter-tip">
             仅筛选当前目录，匹配 {{ sortedDirs.length + sortedFiles.length }} 项
           </div>
@@ -878,7 +887,7 @@ watch(
                     <span class="folder-name-icon"><SvgIcon name="badge-folder" :size="18" /></span>
                     <span class="folder-name-text" :title="dir.name">{{ dir.name }}</span>
                   </div>
-                  <span class="folder-time-cell">
+                  <span v-if="showSecondaryColumn" class="folder-time-cell">
                     <span class="folder-time-cell__full">{{ formatTime(dir.mod_time) }}</span>
                     <span class="folder-time-cell__compact">{{ formatFolderTimeShort(dir.mod_time) }}</span>
                   </span>
@@ -896,7 +905,7 @@ watch(
                     <span class="folder-name-icon"><SvgIcon name="badge-file" :size="18" /></span>
                     <span class="folder-name-text">{{ file.name }}</span>
                   </span>
-                  <span class="folder-time-cell">
+                  <span v-if="showSecondaryColumn" class="folder-time-cell">
                     <span class="folder-time-cell__full">{{ formatSize(file.size) }}</span>
                     <span class="folder-time-cell__compact">{{ formatSize(file.size) }}</span>
                   </span>
@@ -969,7 +978,8 @@ watch(
   font-size: 18px;
   font-weight: 600;
   color: var(--text);
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
 }
 .folder-selector__header-tools {
   margin-left: auto;
@@ -1285,6 +1295,10 @@ watch(
 .folder-selector__list.folder-selector__table--multi .folder-table-header,
 .folder-selector__list.folder-selector__table--multi .folder-table-row {
   grid-template-columns: 48px minmax(0, 1fr) 200px;
+}
+.folder-selector__list.folder-selector__table--single-column .folder-table-header,
+.folder-selector__list.folder-selector__table--single-column .folder-table-row {
+  grid-template-columns: minmax(0, 1fr);
 }
 .folder-table-header {
   flex-shrink: 0;

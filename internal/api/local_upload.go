@@ -208,6 +208,11 @@ func (h *Handler) browseLocalUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, domain.Errorf(domain.CodeValidation, "路径超出映射目录范围"))
 		return
 	}
+	dir, err := resolveLocalUploadBrowseDir(m.Path, dir)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		writeErr(w, domain.Errorf(domain.CodeDriverError, "读取目录失败：%v", err))
@@ -510,6 +515,21 @@ func buildLocalUploadSources(abs, rel string, isDir bool) ([]localUploadSource, 
 	return sources, nil
 }
 
+func resolveLocalUploadBrowseDir(root, dir string) (string, error) {
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", domain.Errorf(domain.CodeDriverError, "读取目录失败：%v", err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", domain.Errorf(domain.CodeDriverError, "读取目录失败：%v", err)
+	}
+	if !isWithinRoot(resolvedDir, resolvedRoot) {
+		return "", domain.Errorf(domain.CodeValidation, "路径超出映射目录范围")
+	}
+	return resolvedDir, nil
+}
+
 func resolveLocalUploadSourceUnderRoot(abs, resolvedRoot string) (string, error) {
 	resolvedPath, err := filepath.EvalSymlinks(abs)
 	if err != nil {
@@ -623,11 +643,4 @@ func isWithinRoot(abs, root string) bool {
 		return true
 	}
 	return strings.HasPrefix(abs, root+string(filepath.Separator))
-}
-
-func boolString(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
 }

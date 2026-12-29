@@ -6,7 +6,7 @@ import (
 	"unicode/utf8"
 
 	"litepan/internal/domain"
-	"litepan/internal/mediaorganize/rules"
+	"litepan/internal/mediaorganize"
 )
 
 // openMediaParseName 复用目录整理的识别规则，供插件和外部调用方解析单个文件名或目录名。
@@ -24,16 +24,10 @@ func (h *Handler) openMediaParseName(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, domain.Errorf(domain.CodeValidation, "name 只能是单个文件名或目录名"))
 		return
 	}
-	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
-	var parsed rules.ParsedMedia
-	switch kind {
-	case "", "file":
-		parsed = rules.ParseFilenameStrict(name)
-	case "dir", "directory":
-		parsed = rules.ParseDirName(name)
-	default:
-		writeErr(w, domain.Errorf(domain.CodeValidation, "kind 只能是 file 或 dir"))
+	parsed, err := mediaorganize.ParseName(name, r.URL.Query().Get("kind"))
+	if err != nil {
+		writeErr(w, err)
 		return
 	}
-	writeOK(w, rules.NormalizeParsedMedia(parsed).ToMap())
+	writeOK(w, parsed)
 }

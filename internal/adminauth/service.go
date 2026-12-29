@@ -807,6 +807,14 @@ func (s *Service) configBool(ctx context.Context, key string, fallback bool) boo
 	}
 }
 
+// InvalidateConfigCache 在设置服务直接写入共享配置后清缓存。
+func (s *Service) InvalidateConfigCache() {
+	s.configMu.Lock()
+	s.configLoaded = false
+	s.configValues = map[string]string{}
+	s.configMu.Unlock()
+}
+
 func (s *Service) configValue(ctx context.Context, key string) (string, bool, error) {
 	s.configMu.RLock()
 	if s.configLoaded {

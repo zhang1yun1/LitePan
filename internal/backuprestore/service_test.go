@@ -2,11 +2,13 @@ package backuprestore
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"litepan/internal/aiorganize"
 	"litepan/internal/cache"
 	"litepan/internal/domain"
 	"litepan/internal/store"
@@ -165,6 +167,46 @@ func TestSettingsRestoreKeepsCurrentAccountsAndAdmin(t *testing.T) {
 	}
 	if len(accounts) != 2 {
 		t.Fatalf("settings restore changed accounts: %d", len(accounts))
+	}
+}
+
+func TestSettingsRestoreMigratesLegacyAI(t *testing.T) {
+	env := newTestEnv(t)
+	env.close(t)
+	payload := settingsPayload{Version: settingsPayloadVersion, Configs: map[string]string{
+		"ai_organize_api_key": " old-key ", "ai_organize_model": " model ", "ai_organize_base_url": " ",
+	}}
+	if err := writeJSONAtomic(filepath.Join(env.root, "settings", "configs.json"), payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyStagedRestore(env.ctx, env.dataDir, env.dbPath, env.root, pendingPlan{Scope: ScopeSettings}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(env.ctx, store.Options{Path: env.dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	values, err := store.New(db).Configs.All(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key := range payload.Configs {
+		if _, ok := values[key]; ok {
+			t.Errorf("旧设置 %s 不应回写", key)
+		}
+	}
+	var items []aiorganize.Instance
+	if err := json.Unmarshal([]byte(values["ai_organize_instances"]), &items); err != nil || len(items) != 1 {
+		t.Fatalf("旧模型未恢复，数量 %d，错误 %v", len(items), err)
+	}
+	if it := items[0]; it.ID == "" || !it.Default || it.APIKey != "old-key" || it.Model != "model" || it.BaseURL != "https://api.deepseek.com" {
+		t.Error("恢复的默认模型与 0027 迁移结果不符")
+	}
+	const current = `[{"id":"saved","api_key":"new-key"}]`
+	payload.Configs["ai_organize_instances"] = current
+	if err := migrateLegacyAI(payload.Configs); err != nil || payload.Configs["ai_organize_instances"] != current {
+		t.Fatalf("不应覆盖包内已有实例，错误 %v", err)
 	}
 }
 
@@ -330,5 +372,147 @@ func TestBackupTamperIsDetected(t *testing.T) {
 	_ = file.Close()
 	if _, err := env.service.PrepareRestore(env.ctx, record.ID, RestoreRequest{Password: testPassword}); err == nil || !strings.Contains(err.Error(), "校验失败") {
 		t.Fatalf("tamper error = %v", err)
+	}
+}
+
+func seedAdminTwoFactor(t *testing.T, env *testEnv) {
+	t.Helper()
+	for i, value := range []string{"true", "encrypted-totp-secret", `["recovery-hash"]`} {
+		if err := env.store.Configs.Set(env.ctx, adminTwoFactorKeys[i], value); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertNoAdminTwoFactor(t *testing.T, all map[string]string) {
+	t.Helper()
+	for _, key := range adminTwoFactorKeys {
+		if _, ok := all[key]; ok {
+			t.Fatalf("不应保留 2FA 配置 %s", key)
+		}
+	}
+}
+
+func TestSettingsBackupDropsTwoFactorAndRestoreClearsIt(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.close(t)
+	seedAdminTwoFactor(t, env)
+	record, err := env.service.Create(env.ctx, CreateRequest{Note: "settings", Password: testPassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extractDir := t.TempDir()
+	if _, _, err := env.service.inspectBackup(env.ctx, env.service.backupPath(record.ID), testPassword, extractDir); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := readSettingsPayload(filepath.Join(extractDir, "settings", "configs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoAdminTwoFactor(t, payload.Configs)
+	if _, err := env.service.PrepareRestore(env.ctx, record.ID, RestoreRequest{Password: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	st := env.applyAndReopen(t, StateRestoreSuccess)
+	all, err := st.Configs.All(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoAdminTwoFactor(t, all)
+}
+
+func TestFullBackupDropsTwoFactorAndRestoreClearsIt(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.close(t)
+	seedAdminTwoFactor(t, env)
+	createAccount(t, env, "backup-account")
+	record, err := env.service.Create(env.ctx, CreateRequest{Note: "full", Password: testPassword, IncludeAccounts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extractDir := t.TempDir()
+	if _, _, err := env.service.inspectBackup(env.ctx, env.service.backupPath(record.ID), testPassword, extractDir); err != nil {
+		t.Fatal(err)
+	}
+	backupDB, err := store.Open(env.ctx, store.Options{Path: filepath.Join(extractDir, "database", "litepan.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.New(backupDB).Configs.All(env.ctx)
+	if closeErr := backupDB.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoAdminTwoFactor(t, all)
+	if _, err := env.service.PrepareRestore(env.ctx, record.ID, RestoreRequest{Password: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	st := env.applyAndReopen(t, StateRestoreSuccess)
+	all, err = st.Configs.All(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoAdminTwoFactor(t, all)
+}
+
+func TestPrepareFullRestoreDropsOldTwoFactor(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.close(t)
+	stageDir := t.TempDir()
+	dbPath := filepath.Join(stageDir, "database", "litepan.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(env.ctx, store.Options{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrate(env.ctx); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	for i, value := range []string{"true", "old-encrypted-totp", `["old-recovery-hash"]`} {
+		if err := store.New(db).Configs.Set(env.ctx, adminTwoFactorKeys[i], value); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.service.prepareFullDatabase(env.ctx, stageDir, false); err != nil {
+		t.Fatal(err)
+	}
+	check, err := store.Open(env.ctx, store.Options{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	all, err := store.New(check).Configs.All(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoAdminTwoFactor(t, all)
+}
+
+func TestFilterSettingsConfigsDropsTwoFactorAndStrmKeys(t *testing.T) {
+	got := filterSettingsConfigs(map[string]string{
+		"strm_token":                "backup-token",
+		"strm_retired_token_hashes": `["backup-hash"]`,
+		"cache_ttl":                 "15",
+		adminTwoFactorKeys[0]:       "true",
+		adminTwoFactorKeys[1]:       "old-secret",
+		adminTwoFactorKeys[2]:       "[]",
+	})
+	assertNoAdminTwoFactor(t, got)
+	for _, key := range []string{"strm_token", "strm_retired_token_hashes"} {
+		if _, ok := got[key]; ok {
+			t.Errorf("仅设置备份和恢复不应包含 %s", key)
+		}
+	}
+	if got["cache_ttl"] != "15" {
+		t.Fatalf("普通设置不应被过滤：%#v", got)
 	}
 }

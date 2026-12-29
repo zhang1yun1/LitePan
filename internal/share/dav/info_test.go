@@ -1,12 +1,31 @@
 package dav
 
 import (
+	"mime"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
 
 	"litepan/internal/domain"
 )
+
+func TestHeadDirectoryAndFileHeaders(t *testing.T) {
+	mod := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	s := newMoveTestServer(t, &moveTestDriver{children: map[string][]domain.FileItem{"": {
+		{ID: "dir", Name: "目录", IsDir: true}, {ID: "file", Name: "movie.mp4", Size: 8, ModTime: mod}, {ID: "unknown", Name: "unknown-extension", Size: 8, ModTime: mod},
+	}}})
+	for path, typ := range map[string]string{"/dav/": "httpd/unix-directory", "/dav/盘": "httpd/unix-directory", "/dav/盘/目录": "httpd/unix-directory", "/dav/盘/movie.mp4": mime.TypeByExtension(".mp4"), "/dav/盘/unknown-extension": "application/octet-stream"} {
+		w := httptest.NewRecorder()
+		if !s.serveRead(w, httptest.NewRequest(http.MethodHead, path, nil)) || w.Code != http.StatusOK || w.Body.Len() != 0 || w.Header().Get("Content-Type") != typ {
+			t.Errorf("HEAD %s：%d %v，正文 %q", path, w.Code, w.Header(), w.Body.String())
+		}
+		if typ != "httpd/unix-directory" && (w.Header().Get("ETag") == "" || w.Header().Get("Content-Length") != "8" || w.Header().Get("Accept-Ranges") != "bytes" || w.Header().Get("Last-Modified") != mod.Format(http.TimeFormat)) {
+			t.Errorf("文件 HEAD 缺少响应元数据：%v", w.Header())
+		}
+	}
+}
 
 func TestFileInfoFromNode(t *testing.T) {
 	mod := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)

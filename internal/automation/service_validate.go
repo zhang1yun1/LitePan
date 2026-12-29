@@ -3,6 +3,7 @@ package automation
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"litepan/internal/domain"
@@ -18,23 +19,23 @@ func actionIssue(index int, actionType, message string) ValidationIssue {
 	return ValidationIssue{Level: "error", Message: message, ActionIndex: index, ActionType: actionType}
 }
 
-func (s *Service) ValidateRule(ctx context.Context, actions []RuleAction) (ValidationResult, error) {
-	return s.validateRule(ctx, actions, nil, "")
-}
-
 func (s *Service) ValidateRuleForTrigger(ctx context.Context, triggerType string, triggerConfig map[string]any, actions []RuleAction) (ValidationResult, error) {
 	triggerType = strings.TrimSpace(triggerType)
 	var triggerTask *domain.MediaOrganizeTask
 	if triggerType == domain.AutomationTriggerOrganizeCompleted && s.organize != nil {
 		params := parseOrganizeActionParams(triggerConfig)
 		if params.taskID != "" {
-			triggerTask, _ = s.organize.GetSavedTask(ctx, params.taskID)
+			var err error
+			triggerTask, err = s.organize.GetSavedTask(ctx, params.taskID)
+			if err != nil {
+				return ValidationResult{}, err
+			}
 		}
 	}
-	return s.validateRule(ctx, actions, triggerTask, triggerType)
+	return s.validateRule(ctx, actions, triggerTask, triggerType), nil
 }
 
-func (s *Service) validateRule(ctx context.Context, actions []RuleAction, triggerTask *domain.MediaOrganizeTask, triggerType string) (ValidationResult, error) {
+func (s *Service) validateRule(ctx context.Context, actions []RuleAction, triggerTask *domain.MediaOrganizeTask, triggerType string) ValidationResult {
 	issues := make([]ValidationIssue, 0)
 	organizeTasks := map[string]*domain.MediaOrganizeTask{}
 	strmTasks := map[int64]*domain.StrmTask{}
@@ -56,7 +57,7 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 				issues = append(issues, actionIssue(index, action.Type, "未选择整理任务"))
 				continue
 			}
-			task := loadValidationTask(ctx, organizeTasks, taskID, s.organize.GetTask)
+			task := loadValidationTask(ctx, organizeTasks, taskID, s.organize.GetSavedTask)
 			if task == nil {
 				issues = append(issues, actionIssue(index, action.Type, "整理任务不存在"))
 				continue
@@ -81,6 +82,10 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 		case domain.AutomationActionStrmScrape:
 			params := parseStrmScrapeActionParams(action.Params)
 			taskID := params.taskID
+			if taskID < 0 {
+				issues = append(issues, actionIssue(index, action.Type, "STRM 任务 ID 无效"))
+				continue
+			}
 			if taskID > 0 && loadValidationTask(ctx, strmTasks, taskID, s.strm.GetTask) == nil {
 				issues = append(issues, actionIssue(index, action.Type, "STRM 任务不存在"))
 				continue
@@ -123,7 +128,7 @@ func (s *Service) validateRule(ctx context.Context, actions []RuleAction, trigge
 		}
 	}
 	issues = s.appendOrganizeStrmIssues(issues, organizeActions, strmActions)
-	return ValidationResult{OK: len(issues) == 0, Issues: issues}, nil
+	return ValidationResult{OK: len(issues) == 0, Issues: issues}
 }
 
 func loadValidationTask[ID comparable, T any](ctx context.Context, loaded map[ID]*T, id ID, get func(context.Context, ID) (*T, error)) *T {
@@ -221,6 +226,13 @@ func (s *Service) organizeStrmConflict(
 	return "整理目标目录不在 STRM 扫描目录内"
 }
 
+func validClock(value any) bool {
+	hour, minute, ok := strings.Cut(strings.TrimSpace(anyString(value)), ":")
+	h, hErr := strconv.ParseUint(hour, 10, 8)
+	m, mErr := strconv.ParseUint(minute, 10, 8)
+	return ok && hErr == nil && mErr == nil && len(hour) <= 2 && len(minute) <= 2 && h < 24 && m < 60
+}
+
 func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, error) {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
@@ -230,32 +242,25 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 		return in, domain.Errorf(domain.CodeValidation, "自动化名称不能超过40个字符")
 	}
 	in.TriggerType = strings.TrimSpace(in.TriggerType)
-	switch in.TriggerType {
-	case domain.AutomationTriggerDaily, domain.AutomationTriggerInterval, domain.AutomationTriggerAdvanced,
-		domain.AutomationTriggerWebhook, domain.AutomationTriggerOfflineDownload, domain.AutomationTriggerOrganizeCompleted,
-		domain.AutomationTriggerStrmUpdated:
-	default:
-		return in, domain.Errorf(domain.CodeValidation, "触发条件不支持")
-	}
 	if in.TriggerConfig == nil {
 		in.TriggerConfig = map[string]any{}
 	}
 	var triggerTask *domain.MediaOrganizeTask
 	switch in.TriggerType {
 	case domain.AutomationTriggerDaily:
-		if strings.TrimSpace(anyString(in.TriggerConfig["time"])) == "" {
-			return in, domain.Errorf(domain.CodeValidation, "请选择每天触发时间")
+		if !validClock(in.TriggerConfig["time"]) {
+			return in, domain.Errorf(domain.CodeValidation, "请选择有效的每天触发时间")
 		}
 	case domain.AutomationTriggerInterval:
-		if strings.TrimSpace(anyString(in.TriggerConfig["start_time"])) == "" {
-			return in, domain.Errorf(domain.CodeValidation, "请选择首次触发时间")
+		if !validClock(in.TriggerConfig["start_time"]) {
+			return in, domain.Errorf(domain.CodeValidation, "请选择有效的首次触发时间")
 		}
 		if anyInt(in.TriggerConfig["interval_hours"]) <= 0 {
 			return in, domain.Errorf(domain.CodeValidation, "间隔小时必须大于 0")
 		}
 	case domain.AutomationTriggerAdvanced:
-		if strings.TrimSpace(anyString(in.TriggerConfig["time"])) == "" {
-			return in, domain.Errorf(domain.CodeValidation, "请选择触发时间")
+		if !validClock(in.TriggerConfig["time"]) {
+			return in, domain.Errorf(domain.CodeValidation, "请选择有效的触发时间")
 		}
 		switch anyString(in.TriggerConfig["schedule_mode"]) {
 		case "weekly":
@@ -296,6 +301,8 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 		in.TriggerConfig = map[string]any{"task_id": params.taskID, "max_risk_percent": params.maxRiskPercent}
 	case domain.AutomationTriggerStrmUpdated:
 		in.TriggerConfig = map[string]any{}
+	default:
+		return in, domain.Errorf(domain.CodeValidation, "触发条件不支持")
 	}
 	if in.Status != domain.AutomationStatusRunning && in.Status != domain.AutomationStatusPaused {
 		in.Status = domain.AutomationStatusRunning
@@ -303,8 +310,8 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 	if len(in.Actions) == 0 {
 		return in, domain.Errorf(domain.CodeValidation, "至少需要添加一个执行动作")
 	}
-	if len(in.Actions) > 12 {
-		return in, domain.Errorf(domain.CodeValidation, "当前最多支持 12 个动作")
+	if len(in.Actions) > 16 {
+		return in, domain.Errorf(domain.CodeValidation, "当前最多支持 16 个动作")
 	}
 	for i := range in.Actions {
 		if in.Actions[i].ID == "" {
@@ -321,10 +328,7 @@ func (s *Service) normalizeInput(ctx context.Context, in RuleInput) (RuleInput, 
 		}
 		in.Actions[i].Condition = normalizedCondition(in.Actions[i].Condition, i)
 	}
-	validation, err := s.validateRule(ctx, in.Actions, triggerTask, in.TriggerType)
-	if err != nil {
-		return in, err
-	}
+	validation := s.validateRule(ctx, in.Actions, triggerTask, in.TriggerType)
 	if !validation.OK {
 		return in, domain.Errorf(domain.CodeValidation, "%s", validation.Issues[0].Message)
 	}

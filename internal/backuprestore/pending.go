@@ -1,7 +1,9 @@
 package backuprestore
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"litepan/internal/aiorganize"
 	"litepan/internal/cache"
+	"litepan/internal/settings"
 	"litepan/internal/store"
 )
 
@@ -51,7 +55,7 @@ func ApplyPending(ctx context.Context, opts ApplyOptions) (Status, error) {
 	}
 	stageDir := filepath.Join(restoreDir, "staging", plan.StageDir)
 	if plan.Scope == ScopeFull {
-		if err := prepareRestoreDatabase(ctx, filepath.Join(stageDir, "database", "litepan.db"), nil); err != nil {
+		if err := prepareRestoreDatabase(ctx, filepath.Join(stageDir, "database", "litepan.db"), nil, nil); err != nil {
 			return Status{}, fmt.Errorf("validate staged restore: %w", err)
 		}
 	} else if plan.ReplaceSecret || plan.ReplaceFavs {
@@ -172,6 +176,31 @@ func copyOptionalFile(source, destination string, mode os.FileMode) (bool, error
 	return true, nil
 }
 
+// 仅设置恢复晚于数据库迁移，旧包里的 AI 散键不会经过 0027。
+func migrateLegacyAI(values map[string]string) error {
+	key := strings.TrimSpace(values["ai_organize_api_key"])
+	baseURL := strings.TrimSpace(values["ai_organize_base_url"])
+	model := strings.TrimSpace(values["ai_organize_model"])
+	delete(values, "ai_organize_api_key")
+	delete(values, "ai_organize_base_url")
+	delete(values, "ai_organize_model")
+
+	var existing []json.RawMessage
+	if key == "" || (json.Unmarshal([]byte(values[settings.KeyAIOrganizeInstances]), &existing) == nil && len(existing) > 0) {
+		return nil
+	}
+	raw, err := json.Marshal([]aiorganize.Instance{{
+		ID: randomHex(16), Name: "默认", Default: true, APIKey: key,
+		BaseURL: cmp.Or(baseURL, "https://api.deepseek.com"),
+		Model:   cmp.Or(model, "deepseek-chat"),
+	}})
+	if err != nil {
+		return err
+	}
+	values[settings.KeyAIOrganizeInstances] = string(raw)
+	return nil
+}
+
 func applyStagedRestore(ctx context.Context, dataDir, dbPath, stageDir string, plan pendingPlan) error {
 	if plan.Scope == ScopeSettings {
 		// 旧计划也保留了 configs.json。始终忽略准备时的整库快照，保留等待重启期间的写入。
@@ -180,6 +209,9 @@ func applyStagedRestore(ctx context.Context, dataDir, dbPath, stageDir string, p
 			return err
 		}
 		values := filterSettingsConfigs(payload.Configs)
+		if err := migrateLegacyAI(values); err != nil {
+			return err
+		}
 		if plan.RestoreAdmin {
 			values["admin_session_generation"] = randomHex(16)
 		} else {
@@ -187,7 +219,7 @@ func applyStagedRestore(ctx context.Context, dataDir, dbPath, stageDir string, p
 				delete(values, key)
 			}
 		}
-		return prepareRestoreDatabase(ctx, dbPath, values)
+		return prepareRestoreDatabase(ctx, dbPath, values, adminTwoFactorKeys)
 	}
 	if err := atomicReplaceFile(filepath.Join(stageDir, "database", "litepan.db"), dbPath, 0o600); err != nil {
 		return fmt.Errorf("replace database: %w", err)
@@ -203,7 +235,7 @@ func applyStagedRestore(ctx context.Context, dataDir, dbPath, stageDir string, p
 			return fmt.Errorf("replace favorites: %w", err)
 		}
 	}
-	return prepareRestoreDatabase(ctx, dbPath, nil)
+	return prepareRestoreDatabase(ctx, dbPath, nil, adminTwoFactorKeys)
 }
 
 func restoreRollback(ctx context.Context, dataDir, dbPath, rollbackDir string, manifest rollbackManifest) error {
@@ -222,7 +254,7 @@ func restoreRollback(ctx context.Context, dataDir, dbPath, rollbackDir string, m
 		return err
 	}
 	if manifest.DatabaseExisted {
-		return prepareRestoreDatabase(ctx, dbPath, nil)
+		return prepareRestoreDatabase(ctx, dbPath, nil, nil)
 	}
 	return nil
 }
@@ -237,7 +269,7 @@ func restoreOptionalFile(source, destination string, existed bool, mode os.FileM
 	return nil
 }
 
-func prepareRestoreDatabase(ctx context.Context, path string, settings map[string]string) error {
+func prepareRestoreDatabase(ctx context.Context, path string, settings map[string]string, remove []string) error {
 	db, err := store.Open(ctx, store.Options{Path: path})
 	if err != nil {
 		return err
@@ -246,8 +278,8 @@ func prepareRestoreDatabase(ctx context.Context, path string, settings map[strin
 		_ = db.Close()
 		return err
 	}
-	if len(settings) > 0 {
-		if err := db.ReplaceConfigs(ctx, nil, settings); err != nil {
+	if len(settings) > 0 || len(remove) > 0 {
+		if err := db.ReplaceConfigs(ctx, remove, settings); err != nil {
 			_ = db.Close()
 			return err
 		}

@@ -116,10 +116,6 @@ func sourceRootPrefix(displayPath string) string {
 	return cleaned[len(cleaned)-1] + "/"
 }
 
-func (s *Service) ScanSources(ctx context.Context, sourceAccountID int64, roots []ScanRoot, methodID string) (*ScanResult, error) {
-	return s.scanSources(ctx, sourceAccountID, roots, methodID, nil)
-}
-
 func (s *Service) ScanSourcesStream(
 	ctx context.Context,
 	sourceAccountID int64,
@@ -323,15 +319,11 @@ func (s *Service) scanSources(
 					acc.truncatedReason = fmt.Sprintf("文件数量超过 %d 个", maxScanFiles)
 					break
 				}
-				hash, err := s.resolveHash(ctx, sourceAccountID, &item, methodID, false)
-				if err != nil {
-					return nil, fmt.Errorf("读取文件 %s 指纹失败: %w", listed.node.relPrefix+item.Name, err)
-				}
 				rec := scanFileRec{
 					id:      item.ID,
 					name:    item.Name,
 					size:    item.Size,
-					hash:    hash,
+					hash:    driver.HashFromItem(&item, methodID),
 					relPath: listed.node.relPrefix + item.Name,
 					relDir:  strings.TrimSuffix(listed.node.relPrefix, "/"),
 				}
@@ -518,11 +510,11 @@ func countShallowDirs(tree []ScanTreeNode) int {
 	return total
 }
 
-func (s *Service) resolveHash(ctx context.Context, accountID int64, item *domain.FileItem, methodID string, allowStream bool) (string, error) {
+func (s *Service) resolveHash(ctx context.Context, accountID int64, item *domain.FileItem, methodID string) (string, error) {
 	if h := driver.HashFromItem(item, methodID); h != "" {
 		return h, nil
 	}
-	if !allowStream || item == nil || strings.TrimSpace(item.ID) == "" {
+	if item == nil || strings.TrimSpace(item.ID) == "" {
 		return "", nil
 	}
 	var hash string
@@ -547,7 +539,7 @@ func (s *Service) resolveHash(ctx context.Context, accountID int64, item *domain
 	return hash, err
 }
 
-func (s *Service) ensureFileHash(ctx context.Context, sourceAccountID int64, f *TransferFile, methodID string, allowStream bool) (string, error) {
+func (s *Service) ensureFileHash(ctx context.Context, sourceAccountID int64, f *TransferFile, methodID string) (string, error) {
 	if h := strings.TrimSpace(f.Hash); h != "" {
 		return strings.ToLower(h), nil
 	}
@@ -559,7 +551,7 @@ func (s *Service) ensureFileHash(ctx context.Context, sourceAccountID int64, f *
 	if err != nil {
 		return "", err
 	}
-	hash, err := s.resolveHash(ctx, sourceAccountID, item, methodID, allowStream)
+	hash, err := s.resolveHash(ctx, sourceAccountID, item, methodID)
 	if err != nil {
 		return "", err
 	}
@@ -613,32 +605,24 @@ func (s *Service) ProbeStream(ctx context.Context, sourceAccountID, targetAccoun
 		if fileHash == "" {
 			_ = emit(StreamEvent{"event": "hashing", "rel_path": f.RelPath, "name": f.Name})
 			var err error
-			fileHash, err = s.ensureFileHash(ctx, sourceAccountID, f, methodID, true)
+			fileHash, err = s.ensureFileHash(ctx, sourceAccountID, f, methodID)
 			if err != nil {
 				s.log.Warn("跨盘秒传计算指纹失败", "name", f.Name, "err", err)
 			}
 		}
-		reuse := false
-		probeErr := ""
-		var terminalErr error
+		var reuse bool
+		var probeErr error
 		if fileHash != "" {
 			if directProbe {
-				var err error
-				reuse, err = s.tryRapidProbe(ctx, targetAccountID, probeParentID, f.Name, methodID, fileHash, f.Size)
-				if err != nil {
-					probeErr = err.Error()
-					if driver.IsRapidProbeTerminal(err) {
-						terminalErr = err
-					}
-				}
+				reuse, probeErr = s.tryRapidProbe(ctx, targetAccountID, probeParentID, f.Name, methodID, fileHash, f.Size)
 			} else {
-				var errMsg string
-				reuse, _, errMsg, _ = s.tryRapidUpload(ctx, targetAccountID, probeParentID, f.Name, methodID, fileHash, f.Size, 2)
-				probeErr = errMsg
+				reuse, _, probeErr = s.tryRapidUpload(ctx, targetAccountID, probeParentID, f.Name, methodID, fileHash, f.Size, 2)
 			}
-			if probeErr != "" {
-				s.log.Warn("跨盘秒传试探失败", "name", f.Name, "err", probeErr)
-			}
+		}
+		message := ""
+		if probeErr != nil {
+			message = probeErr.Error()
+			s.log.Warn("跨盘秒传试探失败", "name", f.Name, "err", probeErr)
 		}
 		if reuse {
 			okCount++
@@ -650,12 +634,12 @@ func (s *Service) ProbeStream(ctx context.Context, sourceAccountID, targetAccoun
 			"rel_path": f.RelPath,
 			"reuse":    reuse,
 			"hash":     fileHash,
-			"error":    probeErr,
+			"error":    message,
 		}); err != nil {
 			return err
 		}
-		if terminalErr != nil {
-			return terminalErr
+		if directProbe && driver.IsRapidProbeTerminal(probeErr) {
+			return probeErr
 		}
 	}
 	return emit(StreamEvent{"event": "end", "ok": okCount, "no": noCount})
@@ -794,7 +778,7 @@ func (s *Service) executeTransferFile(ctx context.Context, in executeFileInput) 
 		}
 	}
 
-	fileHash, err := s.ensureFileHash(ctx, in.sourceAccountID, f, in.methodID, true)
+	fileHash, err := s.ensureFileHash(ctx, in.sourceAccountID, f, in.methodID)
 	if err != nil {
 		s.log.Warn("跨盘秒传执行前取指纹失败", "name", f.Name, "err", err)
 	}
@@ -805,16 +789,16 @@ func (s *Service) executeTransferFile(ctx context.Context, in executeFileInput) 
 		return transferItemResult(base, false, "skip", "", "缺少指纹")
 	}
 
-	reuse, fileID, rapidErr, rapidCause := s.tryRapidUpload(ctx, in.targetAccountID, folderID, f.Name, in.methodID, fileHash, f.Size, in.duplicate)
-	if rapidErr != "" {
+	reuse, fileID, err := s.tryRapidUpload(ctx, in.targetAccountID, folderID, f.Name, in.methodID, fileHash, f.Size, in.duplicate)
+	if err != nil {
 		// 超时可能发生在网盘已经落盘之后，列表也可能尚未刷新；这次创建的目录不能按“空目录”递归清理。
-		if rapidUploadMayHaveLanded(rapidCause) {
+		if rapidUploadMayHaveLanded(err) {
 			markKeptDir(in.keptDirs, f.RelDir)
 		}
 		if in.fallback {
-			return s.fallbackTransferResult(ctx, in, base, rapidErr)
+			return s.fallbackTransferResult(ctx, in, base, err.Error())
 		}
-		return transferItemResult(base, false, "error", "", rapidErr)
+		return transferItemResult(base, false, "error", "", err.Error())
 	}
 	if reuse {
 		rememberTargetName(in.nameCache, folderID, f.Name)
@@ -894,8 +878,8 @@ func transferItemResult(base map[string]any, success bool, mode, fileID, errMsg 
 	return base
 }
 
-func (s *Service) tryRapidUpload(ctx context.Context, targetAccountID int64, folderID, name, methodID, hash string, size int64, duplicate int) (reuse bool, fileID string, errMsg string, cause error) {
-	err := s.exec.Run(ctx, targetAccountID, func(drv driver.Driver) error {
+func (s *Service) tryRapidUpload(ctx context.Context, targetAccountID int64, folderID, name, methodID, hash string, size int64, duplicate int) (reuse bool, fileID string, err error) {
+	err = s.exec.Run(ctx, targetAccountID, func(drv driver.Driver) error {
 		uploader, err := driverexec.Require[driver.RapidUploader](drv)
 		if err != nil {
 			return err
@@ -915,10 +899,7 @@ func (s *Service) tryRapidUpload(ctx context.Context, targetAccountID int64, fol
 		fileID = result.FileID
 		return nil
 	})
-	if err != nil {
-		return false, "", err.Error(), err
-	}
-	return reuse, fileID, "", nil
+	return reuse, fileID, err
 }
 
 func rapidUploadMayHaveLanded(err error) bool {

@@ -192,8 +192,10 @@ async function run() {
   }
   const input: Record<string, unknown> = {};
   for (const field of inputs.value) {
-    if (field.type === "account") input[field.key] = Number(values[field.key] || 0);
-    else if (field.type === "file") input[field.key] = selectedFiles[field.key]?.id || "";
+    if (field.type === "account") {
+      const accountId = Number(values[field.key] || 0);
+      if (accountId > 0) input[field.key] = accountId;
+    } else if (field.type === "file") input[field.key] = selectedFiles[field.key]?.id || "";
     else input[field.key] = String(values[field.key] ?? "").trim() || (field.key === "user_agent" ? navigator.userAgent : "");
   }
   const current = new AbortController();
@@ -293,7 +295,7 @@ async function run() {
 
     <template #footer>
       <AppButton type="button" variant="primary" :disabled="running" @click="run">
-        {{ running ? "诊断中…" : "开始诊断" }}
+        {{ running ? "运行中…" : "运行" }}
       </AppButton>
     </template>
   </AppModal>
@@ -315,12 +317,13 @@ async function run() {
 <style scoped>
 .pt-desc { margin: 0; color: var(--text-muted); font-size: 12.5px; line-height: 1.55; }
 .pt-desc + .pt-form { margin-top: 15px; }
-.pt-form { display: grid; gap: 14px; margin-top: 0; }
-.pt-field { display: grid; gap: 6px; }
+.pt-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 0; }
+.pt-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
 .pt-field label { color: var(--text); font-size: 12.5px; font-weight: 650; }
 .pt-required { margin-left: 3px; color: var(--danger); }
 .pt-input, .pt-file {
   width: 100%;
+  min-width: 0;
   min-height: 38px;
   padding: 0 11px;
   border: 1px solid var(--border);

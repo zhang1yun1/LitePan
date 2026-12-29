@@ -24,10 +24,11 @@ import AppInput from "@/components/base/AppInput.vue";
 import AppSelect from "@/components/base/AppSelect.vue";
 import SettingsSegment from "@/components/admin/SettingsSegment.vue";
 import SettingsBoolSegment from "@/components/admin/SettingsBoolSegment.vue";
-import SectionTabBar from "@/components/admin/SectionTabBar.vue";
+import AppTabBar from "@/components/base/AppTabBar.vue";
 import SettingsCard from "@/components/admin/SettingsCard.vue";
 import SettingsRow from "@/components/admin/SettingsRow.vue";
 import SettingsHelpTooltip from "@/components/admin/SettingsHelpTooltip.vue";
+import AdminSaveDock from "@/components/admin/AdminSaveDock.vue";
 import ApiKeySettings from "@/components/admin/ApiKeySettings.vue";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 import TwoFactorSettings from "@/components/admin/TwoFactorSettings.vue";
@@ -133,12 +134,6 @@ const homepageOriginal = reactive({
   header_effects_enabled: true,
   index_strm_auto_detect_enabled: true,
 });
-const apiKeySettingsRef = ref<InstanceType<typeof ApiKeySettings> | null>(null);
-const apiKeyToolbar = reactive({ loading: true, keyCount: 0, maxKeys: 10 });
-const apiKeyAddDisabled = computed(
-  () => apiKeyToolbar.loading || apiKeyToolbar.keyCount >= apiKeyToolbar.maxKeys,
-);
-
 const tabs = computed(() =>
   getAdminPageTabs("settings").map((tab) => ({
     ...tab,
@@ -186,6 +181,7 @@ const servicesDirty = computed(() => systemChangedCount.value > 0);
 function revertSecurityDraft() {
   securityForm.admin_username = securityOriginal.admin_username;
   securityForm.session_timeout = securityOriginal.session_timeout;
+  securityForm.public_index_enabled = securityOriginal.public_index_enabled;
   newPassword.value = "";
   confirmPassword.value = "";
 }
@@ -446,29 +442,9 @@ async function submit() {
 </script>
 
 <template>
-  <div class="settings">
-    <SectionTabBar :model-value="activeTab" :tabs="tabs" @update:model-value="setActiveTab">
-      <template #actions>
-        <AppButton
-          v-if="isApiKeysTab"
-          type="button"
-          variant="primary"
-          :disabled="apiKeyAddDisabled"
-          @click="apiKeySettingsRef?.openCreate()"
-        >
-          新增秘钥
-        </AppButton>
-        <AppButton
-          v-else
-          type="button"
-          variant="primary"
-          :disabled="!canSave || saving"
-          @click="submit"
-        >
-          {{ saving ? "保存中…" : "保存改动" }}
-        </AppButton>
-      </template>
-    </SectionTabBar>
+  <div class="settings" :class="{ 'settings--save-dock': settingsDirty }">
+    <AppTabBar :model-value="activeTab" :tabs="tabs" @update:model-value="setActiveTab">
+    </AppTabBar>
 
     <template v-if="!loading">
       <div v-if="isSecurityTab && canBootstrapRestore" class="bootstrap-restore-card">
@@ -535,6 +511,9 @@ async function submit() {
               <span>确认新密码</span>
             </div>
           </template>
+          <template #status>
+            <span v-if="passwordsMismatch" class="field-error-inline" role="status">两次输入的密码不一致</span>
+          </template>
           <template #control>
             <div class="field-text">
               <AppInput
@@ -544,7 +523,6 @@ async function submit() {
                 autocomplete="new-password"
                 ignore-autofill
               />
-              <p v-if="passwordsMismatch" class="field-error">两次输入的密码不一致</p>
             </div>
           </template>
         </SettingsRow>
@@ -824,11 +802,17 @@ async function submit() {
 
       <ApiKeySettings
         v-else-if="isApiKeysTab"
-        ref="apiKeySettingsRef"
         :accent="accentColor"
-        @toolbar-state="Object.assign(apiKeyToolbar, $event)"
       />
     </template>
+
+    <AdminSaveDock
+      :visible="settingsDirty"
+      :saving="saving"
+      :save-disabled="!canSave"
+      @save="submit"
+      @discard="revertCurrentTab()"
+    />
   </div>
 </template>
 
@@ -847,6 +831,10 @@ async function submit() {
 
 .settings {
   padding-bottom: 24px;
+}
+
+.settings--save-dock {
+  padding-bottom: 98px;
 }
 
 .bootstrap-restore-card {
@@ -888,11 +876,11 @@ async function submit() {
   line-height: 1.55;
 }
 
-.field-error {
-  margin: 6px 0 0;
-  font-size: 12px;
+.field-error-inline {
   color: #dc2626;
-  text-align: right;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
 }
 
 .field-text,

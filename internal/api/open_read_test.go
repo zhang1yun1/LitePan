@@ -237,13 +237,9 @@ func TestOpenDriveReadAPI(t *testing.T) {
 			Client        struct {
 				Kind string `json:"kind"`
 			} `json:"client"`
-			Limits struct {
-				ProbeTimeoutSeconds int `json:"probe_timeout_seconds"`
-				ProbeMaxRedirects   int `json:"probe_max_redirects"`
-			} `json:"limits"`
 		}
 		decodeOpenData(t, get("/api/open/v1/meta", readonly.Key), &meta)
-		if meta.APIVersion != 1 || meta.Client.Kind != "api_key" || meta.Limits.ProbeMaxRedirects != 5 || meta.Limits.ProbeTimeoutSeconds != 10 {
+		if meta.APIVersion != 1 || meta.Client.Kind != "api_key" {
 			t.Fatalf("v1 meta = %+v", meta)
 		}
 		granted := strings.Join(meta.GrantedScopes, ",")
@@ -262,8 +258,8 @@ func TestOpenDriveReadAPI(t *testing.T) {
 		if res := get("/api/open/v1/meta", task.Key); res.Code != 403 {
 			t.Fatalf("v1 meta with task key = %d", res.Code)
 		}
-		if res := call(http.MethodPost, "/api/open/v1/playback/probe", "X-API-Key", readonly.Key, "{}"); res.Code != 403 {
-			t.Fatalf("v1 playback probe with readonly key = %d", res.Code)
+		if res := call(http.MethodPost, "/api/open/v1/playback/describe", "X-API-Key", readonly.Key, "{}"); res.Code != 403 {
+			t.Fatalf("v1 playback describe with readonly key = %d", res.Code)
 		}
 	})
 

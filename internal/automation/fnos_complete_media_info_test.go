@@ -30,7 +30,7 @@ func TestValidateFnosCompleteMediaInfoAction(t *testing.T) {
 	action := []RuleAction{{
 		Type: domain.AutomationActionFnosCompleteMediaInfo, Params: map[string]any{"library_id": "lib-1"},
 	}}
-	result, err := service.ValidateRule(t.Context(), action)
+	result, err := service.ValidateRuleForTrigger(t.Context(), "", nil, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestValidateFnosCompleteMediaInfoAction(t *testing.T) {
 	}
 
 	action[0].Params = map[string]any{}
-	result, err = service.ValidateRule(t.Context(), action)
+	result, err = service.ValidateRuleForTrigger(t.Context(), "", nil, action)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ func TestValidateFnosCompleteMediaInfoAction(t *testing.T) {
 		domain.AutomationActionFnosRefreshMetadata,
 		domain.AutomationActionFnosCompleteMediaInfo,
 	} {
-		result, err = service.ValidateRule(t.Context(), []RuleAction{{
+		result, err = service.ValidateRuleForTrigger(t.Context(), "", nil, []RuleAction{{
 			Type: actionType, Params: map[string]any{},
 		}})
 		if err != nil {
@@ -68,7 +68,7 @@ func TestValidateFnosCompleteMediaInfoAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	unconfigured := New(Options{Fnos: fnosproxy.New(fnosproxy.Options{Settings: unconfiguredSettings})})
-	result, err = unconfigured.ValidateRule(t.Context(), []RuleAction{{
+	result, err = unconfigured.ValidateRuleForTrigger(t.Context(), "", nil, []RuleAction{{
 		Type: domain.AutomationActionFnosCompleteMediaInfo, Params: map[string]any{"library_id": "lib-1"},
 	}})
 	if err != nil {
@@ -76,5 +76,26 @@ func TestValidateFnosCompleteMediaInfoAction(t *testing.T) {
 	}
 	if result.OK || len(result.Issues) != 1 || !strings.Contains(result.Issues[0].Message, "请先在飞牛影视反代中配置管理权限") {
 		t.Fatalf("未配置管理权限应报错: %+v", result)
+	}
+}
+
+func TestFnosRefreshMode(t *testing.T) {
+	if got := parseFnosLibraryActionParams(nil); got.refreshMode != 1 {
+		t.Fatalf("全库默认应只补缺失，得到 %+v", got)
+	}
+	for _, value := range []any{0, "0"} {
+		if got := parseFnosLibraryActionParams(map[string]any{"refresh_mode": value}); got.refreshMode != 0 {
+			t.Fatalf("显式模式 %v 应替换全部，得到 %+v", value, got)
+		}
+	}
+
+	service := New(Options{Fnos: newFnosAutomationService(t)})
+	for _, value := range []any{nil, "", "0abc", 0.5, 2} {
+		result, err := service.ValidateRuleForTrigger(t.Context(), "", nil, []RuleAction{{
+			Type: domain.AutomationActionFnosRefreshMetadata, Params: map[string]any{"refresh_mode": value},
+		}})
+		if err != nil || result.OK {
+			t.Fatalf("非法刷新模式 %#v 应校验失败，得到 %+v，错误 %v", value, result, err)
+		}
 	}
 }

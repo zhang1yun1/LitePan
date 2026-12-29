@@ -54,6 +54,7 @@ type WorkPlayFile struct {
 
 type WorkDetail struct {
 	WorkArtwork
+	Item      Item           `json:"item"`
 	PlayURL   string         `json:"play_url,omitempty"`
 	PlayFiles []WorkPlayFile `json:"play_files,omitempty"`
 	Plot      string         `json:"plot,omitempty"`
@@ -118,7 +119,7 @@ func readWorkDetail(ctx context.Context, root *os.Root, scope Scope, item Item, 
 	}
 	taskID := scope.StrmTaskID
 	store := root.FS()
-	out := WorkDetail{WorkArtwork: workArtwork(store, taskID, g)}
+	out := WorkDetail{Item: item, WorkArtwork: workArtwork(store, taskID, g)}
 	if err := scope.loadDetailEntries(ctx, root, &g, item.MediaType == MediaTypeTV); err != nil {
 		return WorkDetail{}, err
 	}
@@ -246,8 +247,7 @@ const maxStrmPlayURLSize = 8 << 10
 
 // readStrmPlayURL 读取 .strm 第一行可用的播放地址；相对路径由前端补全 origin。
 func readStrmPlayURL(store fs.FS, path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" || !filepath.IsLocal(filepath.FromSlash(path)) {
+	if !filepath.IsLocal(filepath.FromSlash(path)) {
 		return ""
 	}
 	file, err := store.Open(filepath.ToSlash(path))

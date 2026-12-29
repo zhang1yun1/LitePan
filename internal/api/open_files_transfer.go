@@ -1,16 +1,16 @@
 package api
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
 	"litepan/internal/domain"
 	"litepan/internal/driver"
-	"litepan/internal/driver/uploadutil"
+	filesvc "litepan/internal/file"
 	"litepan/internal/playback"
 )
 
@@ -20,8 +20,8 @@ func (h *Handler) openFileContent(w http.ResponseWriter, r *http.Request) {
 	if !ensureServiceReady(w, h.playback != nil && h.accountSvc != nil) {
 		return
 	}
-	fileID := strings.TrimSpace(r.URL.Query().Get("file_id"))
-	if fileID == "" {
+	fileID := r.URL.Query().Get("file_id")
+	if strings.TrimSpace(fileID) == "" {
 		writeErr(w, domain.Errorf(domain.CodeValidation, "缺少 file_id"))
 		return
 	}
@@ -45,6 +45,11 @@ func (h *Handler) openFileUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxOpenUploadBytes+(1<<20))
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			writeErr(w, domain.Errorf(domain.CodeInternal, "暂存上传表单失败"))
+			return
+		}
 		writeErr(w, domain.Errorf(domain.CodeValidation, "上传表单不合法或文件超过 64 MiB"))
 		return
 	}
@@ -66,11 +71,11 @@ func (h *Handler) openFileUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
-	fileName := strings.TrimSpace(r.FormValue("filename"))
-	if fileName == "" {
-		fileName = filepath.Base(header.Filename)
+	fileName := r.FormValue("filename")
+	if !r.Form.Has("filename") {
+		fileName = header.Filename
 	}
-	if err := uploadutil.ValidateFileName(fileName); err != nil {
+	if err := validateOpenFileName(fileName); err != nil {
 		writeErr(w, err)
 		return
 	}
@@ -92,28 +97,23 @@ func (h *Handler) openFileUpload(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(tmpPath)
 	written, copyErr := io.Copy(tmp, io.LimitReader(file, maxOpenUploadBytes+1))
 	closeErr := tmp.Close()
-	if copyErr != nil || closeErr != nil || written > maxOpenUploadBytes {
+	if copyErr != nil || closeErr != nil {
+		writeErr(w, domain.Errorf(domain.CodeInternal, "写入上传临时文件失败"))
+		return
+	}
+	if written > maxOpenUploadBytes {
 		writeErr(w, domain.Errorf(domain.CodeValidation, "上传文件不能超过 64 MiB"))
 		return
 	}
-	parentID := strings.TrimSpace(r.FormValue("parent_id"))
-	if policy == "fail" {
-		items, err := h.files.List(r.Context(), accountID, parentID, true)
-		if err != nil {
-			writeOpenReadError(w, err)
-			return
-		}
-		for _, item := range items {
-			if strings.EqualFold(item.Name, fileName) {
-				writeOK(w, map[string]any{"conflict": true, "filename": fileName})
-				return
-			}
-		}
-	}
+	parentID := r.FormValue("parent_id")
 	result, err := h.files.UploadLocal(r.Context(), accountID, driver.LocalUploadRequest{
-		LocalPath: tmpPath, FileName: fileName, ParentID: parentID, ConflictPolicy: "overwrite",
+		LocalPath: tmpPath, FileName: fileName, ParentID: parentID, ConflictPolicy: policy,
 	})
 	if err != nil {
+		if errors.Is(err, filesvc.ErrUploadConflict) {
+			writeOK(w, map[string]any{"conflict": true, "filename": fileName})
+			return
+		}
 		writeOpenReadError(w, err)
 		return
 	}

@@ -51,33 +51,58 @@ type apiEnvelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-type probeResult struct {
-	OK             bool   `json:"ok"`
-	FileID         string `json:"file_id"`
-	FileName       string `json:"file_name"`
-	FileSize       int64  `json:"file_size"`
-	PlaybackAction string `json:"playback_action"`
-	Reason         string `json:"reason"`
-	TargetHost     string `json:"target_host"`
-	Probe          struct {
-		Attempted     bool   `json:"attempted"`
-		OK            bool   `json:"ok"`
-		Method        string `json:"method"`
-		Status        int    `json:"status"`
-		ElapsedMS     int64  `json:"elapsed_ms"`
-		ContentType   string `json:"content_type"`
-		ContentLength int64  `json:"content_length"`
-		ContentRange  string `json:"content_range"`
-		AcceptRanges  string `json:"accept_ranges"`
-		Error         string `json:"error"`
-		Attempts      []struct {
-			Method    string `json:"method"`
-			Status    int    `json:"status"`
-			ElapsedMS int64  `json:"elapsed_ms"`
-			OK        bool   `json:"ok"`
-			Error     string `json:"error"`
-		} `json:"attempts"`
-	} `json:"probe"`
+type playbackDescription struct {
+	FileID           string `json:"file_id"`
+	FileName         string `json:"file_name"`
+	FileSize         int64  `json:"file_size"`
+	PlaybackAction   string `json:"playback_action"`
+	ForceProxy       bool   `json:"force_proxy"`
+	TargetHost       string `json:"target_host"`
+	NeedsRequest     bool   `json:"needs_request"`
+	DefaultUserAgent string `json:"default_user_agent"`
+}
+
+type playbackRequestResult struct {
+	Attempted     bool   `json:"attempted"`
+	OK            bool   `json:"ok"`
+	Method        string `json:"method"`
+	Status        int    `json:"status"`
+	ElapsedMS     int64  `json:"elapsed_ms"`
+	ContentType   string `json:"content_type"`
+	ContentLength int64  `json:"content_length"`
+	ContentRange  string `json:"content_range"`
+	AcceptRanges  string `json:"accept_ranges"`
+	ErrorCode     string `json:"error_code"`
+}
+
+type probeAttemptView struct {
+	Method    string
+	Status    int
+	ElapsedMS int64
+	OK        bool
+	Error     string
+}
+
+type probeView struct {
+	Attempted     bool
+	OK            bool
+	Method        string
+	Status        int
+	ElapsedMS     int64
+	ContentType   string
+	ContentLength int64
+	ContentRange  string
+	AcceptRanges  string
+	Error         string
+	Attempts      []probeAttemptView
+}
+
+type diagnosisView struct {
+	OK             bool
+	PlaybackAction string
+	Reason         string
+	TargetHost     string
+	Probe          probeView
 }
 
 type apiClient struct {
@@ -128,9 +153,7 @@ func runDiagnosis(api *apiClient, request invokeRequest) (*toolResult, error) {
 	}
 	userAgent, _ := request.Input["user_agent"].(string)
 	userAgent = strings.TrimSpace(userAgent)
-	if userAgent == "" {
-		userAgent = "LitePan-PlaybackDiagnosis/" + pluginVersion
-	}
+	overrideUserAgent, _ := request.Input["override_user_agent"].(bool)
 
 	var meta struct {
 		APIVersion    int      `json:"api_version"`
@@ -139,27 +162,134 @@ func runDiagnosis(api *apiClient, request invokeRequest) (*toolResult, error) {
 	if err := api.getJSON(context.Background(), "/api/open/v1/meta", &meta); err != nil {
 		return nil, fmt.Errorf("读取宿主能力失败：%w", err)
 	}
-	if meta.APIVersion != 1 || !contains(meta.GrantedScopes, "playback.probe") {
-		return nil, errors.New("宿主未授予 playback.probe 权限")
+	if meta.APIVersion != 1 || !contains(meta.GrantedScopes, "playback.read") {
+		return nil, errors.New("宿主未授予 playback.read 权限")
 	}
 
-	var probe probeResult
-	payload := map[string]any{
-		"account_id": accountID,
-		"file_id":    fileID,
-		"user_agent": userAgent,
-	}
-	if err := api.postJSON(context.Background(), "/api/open/v1/playback/probe", payload, &probe); err != nil {
+	describePayload := map[string]any{"account_id": accountID, "file_id": fileID, "user_agent": userAgent}
+	var description playbackDescription
+	if err := api.postJSON(context.Background(), "/api/open/v1/playback/describe", describePayload, &description); err != nil {
 		return nil, err
 	}
-	return buildResult(probe), nil
+	if userAgent == "" {
+		userAgent = strings.TrimSpace(description.DefaultUserAgent)
+	}
+	if userAgent == "" {
+		userAgent = "LitePan-PlaybackDiagnosis/" + pluginVersion
+	}
+	payload := map[string]any{"account_id": accountID, "file_id": fileID, "user_agent": userAgent, "override_user_agent": overrideUserAgent}
+	diagnosis := diagnosisView{
+		PlaybackAction: description.PlaybackAction,
+		Reason:         descriptionReason(description),
+		TargetHost:     description.TargetHost,
+	}
+	if !description.NeedsRequest {
+		diagnosis.OK = true
+		return buildResult(diagnosis), nil
+	}
+
+	head := callPlaybackRequest(api, payload, "HEAD", "")
+	diagnosis.Probe.Attempted = head.Attempted
+	appendAttempt(&diagnosis.Probe, head)
+	if head.OK {
+		diagnosis.OK = true
+		fillProbe(&diagnosis.Probe, head)
+		return buildResult(diagnosis), nil
+	}
+	if shouldTryRangeAfterHead(head.Status) {
+		get := callPlaybackRequest(api, payload, "GET", "bytes=0-0")
+		appendAttempt(&diagnosis.Probe, get)
+		if get.OK {
+			diagnosis.OK = true
+			fillProbe(&diagnosis.Probe, get)
+			return buildResult(diagnosis), nil
+		}
+		diagnosis.Probe.Error = "探测请求未成功"
+		if get.ErrorCode != "" {
+			diagnosis.Probe.Error = requestErrorText(get.ErrorCode)
+		} else {
+			diagnosis.Probe.Status = get.Status
+			diagnosis.Probe.Method = get.Method
+		}
+		return buildResult(diagnosis), nil
+	}
+	diagnosis.Probe.Error = requestErrorText(head.ErrorCode)
+	diagnosis.Probe.Status = head.Status
+	diagnosis.Probe.Method = head.Method
+	diagnosis.Probe.ElapsedMS = head.ElapsedMS
+	return buildResult(diagnosis), nil
 }
 
-func buildResult(probe probeResult) *toolResult {
-	result := &toolResult{
-		OK:    probe.OK,
-		Title: "播放诊断",
+func callPlaybackRequest(api *apiClient, payload map[string]any, method, rangeHeader string) playbackRequestResult {
+	var result playbackRequestResult
+	request := map[string]any{"method": method}
+	for key, value := range payload {
+		request[key] = value
 	}
+	if rangeHeader != "" {
+		request["range"] = rangeHeader
+	}
+	if err := api.postJSON(context.Background(), "/api/open/v1/playback/request", request, &result); err != nil {
+		result = playbackRequestResult{Attempted: true, Method: method, ErrorCode: "network"}
+	}
+	return result
+}
+
+func appendAttempt(out *probeView, result playbackRequestResult) {
+	out.Attempts = append(out.Attempts, probeAttemptView{
+		Method: result.Method, Status: result.Status, ElapsedMS: result.ElapsedMS,
+		OK: result.OK, Error: requestErrorText(result.ErrorCode),
+	})
+}
+
+func fillProbe(out *probeView, result playbackRequestResult) {
+	out.OK = result.OK
+	out.Method = result.Method
+	out.Status = result.Status
+	out.ElapsedMS = result.ElapsedMS
+	out.ContentType = result.ContentType
+	out.ContentLength = result.ContentLength
+	out.ContentRange = result.ContentRange
+	out.AcceptRanges = result.AcceptRanges
+	out.Error = ""
+}
+
+func descriptionReason(description playbackDescription) string {
+	switch description.PlaybackAction {
+	case "local":
+		return "内容位于本机文件，直接本地读取"
+	case "redirect":
+		return "当前播放会 302 跳转到上游直链"
+	}
+	if description.ForceProxy {
+		return "链接标记为只能经 LitePan 代理"
+	}
+	return "当前播放会经 LitePan Range 代理"
+}
+
+func shouldTryRangeAfterHead(status int) bool {
+	return status == http.StatusForbidden || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented
+}
+
+func requestErrorText(code string) string {
+	switch code {
+	case "timeout":
+		return "探测超时"
+	case "canceled":
+		return "探测已取消"
+	case "too_many_redirects":
+		return "重定向次数过多"
+	case "unsupported_redirect":
+		return "不支持的跳转协议"
+	case "network", "invalid_request":
+		return "网络请求失败"
+	default:
+		return ""
+	}
+}
+
+func buildResult(probe diagnosisView) *toolResult {
+	result := &toolResult{OK: probe.OK, Title: "播放诊断"}
 	actionLabel := "本地代理"
 	actionTone := "muted"
 	switch probe.PlaybackAction {

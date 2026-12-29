@@ -22,19 +22,45 @@
         </div>
       </div>
 
-      <section class="screen is-active" id="screen-start">
-        <div class="hero">
-          <div class="hero-icon" aria-hidden="true">
-            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3.2" y="4.6" width="17.6" height="14.8" rx="3.4"></rect>
-              <path d="M6.6 9.4h4.3M6.6 12.6h7.2M15.3 9.4h2.1M15.3 12.6h2.1M6.6 15.7h3.1"></path>
-            </svg>
+      <section class="screen start-screen is-active" id="screen-start">
+        <div class="start-grid">
+          <div class="start-main">
+            <p class="start-eyebrow">SUBTITLE MATCH</p>
+            <h1>给视频，找一份<br>合适的字幕。</h1>
+            <p class="start-copy">选定一部视频，会读取文件名与媒体信息，整理片名、年份和季集；确认后再搜索字幕候选。</p>
+            <div class="start-actions">
+              <button class="btn btn-primary btn-lg" id="start-btn" type="button">选择视频 <span aria-hidden="true">→</span></button>
+              <span class="start-note">先从网盘里选一部视频</span>
+            </div>
           </div>
-          <h1>给视频找一份合适的字幕</h1>
-          <button class="btn btn-primary btn-lg" id="start-btn" type="button">选择视频 <span aria-hidden="true">→</span></button>
+          <aside class="start-guide" aria-label="使用流程">
+            <p class="start-guide__title">接下来</p>
+            <ol>
+              <li class="is-current"><span class="start-guide__num">01</span><span>选择视频</span></li>
+              <li><span class="start-guide__num">02</span><span>核对片名</span></li>
+              <li><span class="start-guide__num">03</span><span>搜索并预览</span></li>
+              <li><span class="start-guide__num">04</span><span>保存到同目录</span></li>
+            </ol>
+          </aside>
         </div>
       </section>
 
+      <section class="screen" id="screen-inspecting" role="status" aria-live="polite">
+        <div class="inspect">
+          <div class="inspect-file">
+            <span class="file-icon" aria-hidden="true">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="2.2"></rect><path d="m10 9.2 4.5 2.8-4.5 2.8z" fill="currentColor" stroke="none"></path></svg>
+            </span>
+            <div class="inspect-file__main">
+              <span class="inspect-file__name" id="inspecting-file-name"></span>
+              <span class="inspect-file__path" id="inspecting-file-path"></span>
+            </div>
+          </div>
+          <div class="inspect-meter" aria-hidden="true"><span></span></div>
+          <p class="inspect-title">正在读取视频信息</p>
+          <p class="inspect-note">识别片名，并读取时长、分辨率和编码…</p>
+        </div>
+      </section>
 
       <section class="screen" id="screen-confirm">
         <div class="chosen-file">
@@ -175,6 +201,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./app.js"></script>
+  <script src="./dist/app.js"></script>
 </body>
 </html>

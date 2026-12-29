@@ -104,3 +104,29 @@ func TestRotateStrmTokenRollsBackAlongWithRetiredDigest(t *testing.T) {
 		t.Fatal("写入失败后内存中的令牌不应改变")
 	}
 }
+
+func TestReloadPicksUpExternalWrite(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(ctx, store.Options{Memory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repo := store.New(db).Configs
+	svc, err := New(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Set(ctx, KeyLogLevel, "debug"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.String(KeyLogLevel); got != "debug" {
+		t.Fatalf("Reload 后应读到外部写入的设置，得到 %q", got)
+	}
+}

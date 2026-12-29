@@ -94,6 +94,11 @@ func (s *Service) scheduleOnce(ctx context.Context) {
 		if rule == nil || rule.Status != domain.AutomationStatusRunning {
 			continue
 		}
+		switch rule.TriggerType {
+		case domain.AutomationTriggerDaily, domain.AutomationTriggerInterval, domain.AutomationTriggerAdvanced:
+		default:
+			continue
+		}
 		cfg := decodeMap(rule.TriggerConfig)
 		nextRun := rule.NextRunAt
 		if nextRun.IsZero() {

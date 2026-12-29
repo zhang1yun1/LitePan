@@ -4,6 +4,7 @@ import "@/styles/base.css";
 import "@/styles/buttons.css";
 import "./page.css";
 import CoverExtractPage from "./CoverExtractPage.vue";
+import { notifyHostHeight, notifyHostReady } from "./bridge";
 
 const params = new URLSearchParams(window.location.search);
 document.documentElement.dataset.theme = params.get("theme") === "dark" ? "dark" : "light";
@@ -25,3 +26,9 @@ window.addEventListener("message", (event) => {
 });
 
 createApp(CoverExtractPage).mount("#app");
+// 全屏界面挂载完成后通知宿主可以撤掉加载遮罩。
+requestAnimationFrame(() => {
+  const height = document.documentElement.scrollHeight;
+  notifyHostHeight(height);
+  notifyHostReady(height);
+});

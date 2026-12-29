@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/md5"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -20,23 +19,6 @@ type rangeSpec struct {
 	Length int64
 }
 
-func computeShooterHash(ctx context.Context, env pluginEnv, accountID int64, fileID string, size int64) (string, error) {
-	ranges, err := shooterRanges(size)
-	if err != nil {
-		return "", err
-	}
-	chunks, err := readRanges(ctx, env, accountID, fileID, ranges)
-	if err != nil {
-		return "", err
-	}
-	parts := make([]string, 0, len(chunks))
-	for _, chunk := range chunks {
-		sum := md5.Sum(chunk)
-		parts = append(parts, hex.EncodeToString(sum[:]))
-	}
-	return joinHashParts(parts), nil
-}
-
 func computeThunderCID(ctx context.Context, env pluginEnv, accountID int64, fileID string, size int64) (string, error) {
 	ranges, err := thunderRanges(size)
 	if err != nil {
@@ -51,19 +33,6 @@ func computeThunderCID(ctx context.Context, env pluginEnv, accountID int64, file
 		_, _ = digest.Write(chunk)
 	}
 	return hexUpper(digest.Sum(nil)), nil
-}
-
-func shooterRanges(size int64) ([]rangeSpec, error) {
-	if size < minHashFileSize {
-		return nil, errors.New("文件小于 60 KiB，无法按射手协议采样哈希")
-	}
-	chunk := int64(4 * 1024)
-	return []rangeSpec{
-		{Start: 4 * 1024, Length: chunk},
-		{Start: size / 3 * 2, Length: chunk},
-		{Start: size / 3, Length: chunk},
-		{Start: size - 8*1024, Length: chunk},
-	}, nil
 }
 
 func thunderRanges(size int64) ([]rangeSpec, error) {
@@ -117,17 +86,6 @@ func readRanges(ctx context.Context, env pluginEnv, accountID int64, fileID stri
 		return nil, firstErr
 	}
 	return out, nil
-}
-
-func joinHashParts(parts []string) string {
-	result := ""
-	for _, part := range parts {
-		if result != "" {
-			result += ";"
-		}
-		result += part
-	}
-	return result
 }
 
 func hexUpper(data []byte) string {

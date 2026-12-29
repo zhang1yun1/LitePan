@@ -169,7 +169,7 @@ func (s *Service) downloadTransferPart(ctx context.Context, w *transferWriter, l
 		link, generation := lh.link, lh.generation
 		lh.mu.Unlock()
 		start := w.offset
-		resp, err := s.doRangeRequest(ctx, lh.accountID, link, start, end, true, false)
+		resp, err := s.doRangeRequest(ctx, lh.accountID, link, start, end, true)
 		if err != nil {
 			release()
 			lastErr = err

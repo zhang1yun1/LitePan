@@ -21,6 +21,7 @@ type strmEntry struct {
 
 // workGroup 一部作品：电影文件夹或剧集根目录；扁平散落的单个 .strm 各自成组。
 type workGroup struct {
+	taskID   int64
 	relKey   string // 相对库根的稳定键（目录或单个 strm 相对路径）
 	absDir   string // 元数据写入目录（扁平时为库根）
 	flatFile string // 非空表示扁平单文件作品，值为 .strm 绝对路径
@@ -68,7 +69,7 @@ func (scope Scope) groupWorks(root string, entries []strmEntry) []workGroup {
 		key, absDir, flat := scope.workKeyForStrm(root, e)
 		g, ok := byKey[key]
 		if !ok {
-			g = &workGroup{relKey: key, absDir: absDir, flatFile: flat}
+			g = &workGroup{taskID: scope.StrmTaskID, relKey: key, absDir: absDir, flatFile: flat}
 			byKey[key] = g
 			order = append(order, key)
 		}

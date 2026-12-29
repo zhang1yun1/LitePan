@@ -3,10 +3,17 @@ package file
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/net/webdav"
+
+	wd "litepan/drivers/WebDAV"
 	"litepan/internal/cache"
 	"litepan/internal/core/driverexec"
 	"litepan/internal/domain"
@@ -64,10 +71,12 @@ func newPathIDMoveService(drv driver.Driver) *Service {
 type pathIDNamedMoveDriver struct {
 	*pathIDMoveDriver
 	namedName string
+	overwrite bool
 	named     bool
 }
 
-func (d *pathIDNamedMoveDriver) MoveFileTo(_ context.Context, _, _, name string, _ bool) error {
+func (d *pathIDNamedMoveDriver) MoveFileTo(_ context.Context, _, _, name string, overwrite bool) error {
+	d.overwrite = overwrite
 	d.namedName = name
 	d.named = true
 	return nil
@@ -147,6 +156,19 @@ func TestMoveAndRenameAllowsExistingNewNameToBeOverwritten(t *testing.T) {
 	}
 }
 
+func TestSameDirOverwriteUsesNamedMover(t *testing.T) {
+	dest := domain.FileItem{ID: "/dest/new", Name: "new", IDKind: domain.IDPath}
+	drv := &pathIDNamedMoveDriver{pathIDMoveDriver: &pathIDMoveDriver{
+		target: []domain.FileItem{dest}, afterRename: []domain.FileItem{dest},
+		renameErr: errors.New("普通改名不允许覆盖"),
+	}}
+	src := domain.FileItem{ID: "/dest/tmp", Name: "tmp", IDKind: domain.IDPath}
+	got, err := newPathIDMoveService(drv).MoveAndRenameFile(t.Context(), 1, src, "dest", "dest", dest.Name, true)
+	if err != nil || !drv.overwrite || drv.namedName != dest.Name || got.ID != dest.ID || len(drv.renameIDs) != 0 {
+		t.Fatalf("同目录覆盖应直接移动到目标名称：got=%+v overwrite=%v name=%q err=%v", got, drv.overwrite, drv.namedName, err)
+	}
+}
+
 func TestMoveAndRenameInvalidatesOverwrittenTargetCaches(t *testing.T) {
 	drv := &pathIDNamedMoveDriver{pathIDMoveDriver: &pathIDMoveDriver{
 		target:      []domain.FileItem{{ID: "/dest/new", Name: "new", IDKind: domain.IDPath}},
@@ -217,5 +239,84 @@ func TestOverwriteStopsWhenBackupNotVisible(t *testing.T) {
 		} else if len(drv.renameIDs) != 1 || !strings.Contains(err.Error(), drv.renameName[0]) {
 			t.Fatalf("不能按旧路径恢复，应返回备份名：%v", err)
 		}
+	}
+}
+
+func TestWebDAVMutationConflicts(t *testing.T) {
+	ctx := t.Context()
+	for _, op := range []string{"move", "rename", "copy", "fallback", "overwrite", "fallbackNew", "fallbackNested"} {
+		t.Run(op, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "dst"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := "dst/a"
+			if op == "rename" {
+				target = "b"
+			}
+			for name, body := range map[string]string{"a": "new", target: "old"} {
+				if name == target && op == "fallbackNew" {
+					continue
+				}
+				if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			handler := &webdav.Handler{FileSystem: webdav.Dir(root), LockSystem: webdav.NewMemLS()}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if op == "fallbackNested" && r.Method == "MKCOL" {
+					t.Error("不应在源目录内创建副本")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				if strings.HasPrefix(op, "fallback") && r.Method == "COPY" {
+					w.WriteHeader(405)
+					return
+				}
+				if r.Method == "PUT" && r.Header.Get("If-None-Match") != "*" {
+					t.Error("流式复制缺少防覆盖条件")
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			drv := wd.New()
+			*drv.GetAddition().(*wd.Addition) = wd.Addition{Address: srv.URL, Username: "mock", Password: "mock"}
+			if err := drv.Init(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = drv.Drop(ctx) }()
+			svc := newPathIDMoveService(drv)
+			var err error
+			switch op {
+			case "fallbackNested":
+				for _, dst := range []string{"/dst", "/dst/child"} {
+					err = svc.CopyFiles(ctx, 1, []string{"/dst"}, dst)
+					if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeValidation {
+						t.Errorf("复制到 %s 应被拒绝，实际 %v", dst, err)
+					}
+				}
+				return
+			case "rename":
+				err = svc.RenameFile(ctx, 1, "/a", "b", "/")
+			case "move":
+				err = svc.MoveFiles(ctx, 1, []string{"/a"}, "/dst", "/")
+			case "overwrite":
+				_, err = svc.MoveAndRenameFile(ctx, 1, domain.FileItem{ID: "/a", Name: "a", IDKind: domain.IDPath}, "/", "/dst", "a", true)
+			default:
+				err = svc.CopyFiles(ctx, 1, []string{"/a"}, "/dst")
+			}
+			want := "old"
+			if op == "overwrite" || op == "fallbackNew" {
+				want = "new"
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if ae, ok := domain.AsAppError(err); !ok || ae.Code != domain.CodeValidation {
+				t.Errorf("应报告同名冲突，实际 %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, target)); err != nil || string(got) != want {
+				t.Fatalf("目标内容 %q，期望 %q，错误 %v", got, want, err)
+			}
+		})
 	}
 }

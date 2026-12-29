@@ -33,6 +33,7 @@ const togglingID = ref("");
 const uninstallingID = ref("");
 const toolDialogOpen = ref(false);
 const customUIDialogOpen = ref(false);
+const openingPluginID = ref("");
 const activePlugin = ref<InstalledPlugin | null>(null);
 const activeTool = ref<PluginTool | null>(null);
 
@@ -173,8 +174,17 @@ async function uninstallPlugin(plugin: InstalledPlugin) {
 function openTool(plugin: InstalledPlugin, tool: PluginTool) {
   activePlugin.value = plugin;
   activeTool.value = tool;
-  if (plugin.ui) customUIDialogOpen.value = true;
-  else toolDialogOpen.value = true;
+  if (plugin.ui) {
+    openingPluginID.value = plugin.id;
+    customUIDialogOpen.value = true;
+  } else {
+    toolDialogOpen.value = true;
+  }
+}
+
+function closeCustomUI() {
+  customUIDialogOpen.value = false;
+  openingPluginID.value = "";
 }
 </script>
 
@@ -198,7 +208,6 @@ function openTool(plugin: InstalledPlugin, tool: PluginTool) {
         <ToolCard
           v-for="plugin in filtered"
           :key="plugin.id"
-          :enabled="plugin.enabled"
           :name="plugin.name"
           :driver="plugin.author ? `${plugin.author} · v${plugin.version}` : `v${plugin.version}`"
           :logo-text="plugin.name.slice(0, 1)"
@@ -252,10 +261,11 @@ function openTool(plugin: InstalledPlugin, tool: PluginTool) {
               :key="tool.id"
               size="sm"
               variant="secondary"
-              :disabled="!plugin.enabled"
+              :disabled="!plugin.enabled || openingPluginID === plugin.id"
+              :aria-busy="openingPluginID === plugin.id"
               @click="openTool(plugin, tool)"
             >
-              {{ tool.name }}
+              {{ openingPluginID === plugin.id ? "打开中…" : tool.name }}
             </AppButton>
           </template>
         </ToolCard>
@@ -325,7 +335,8 @@ function openTool(plugin: InstalledPlugin, tool: PluginTool) {
       :open="customUIDialogOpen"
       :plugin="activePlugin"
       :tool="activeTool"
-      @close="customUIDialogOpen = false"
+      @close="closeCustomUI"
+      @ready="openingPluginID = ''"
     />
   </div>
 </template>

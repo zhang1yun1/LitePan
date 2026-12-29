@@ -59,6 +59,12 @@ func (d *Driver) Init(ctx context.Context) error {
 	c := gowebdav.NewAuthClient(addr, gowebdav.NewAutoAuth(d.add.Username, d.add.Password))
 	c.SetTimeout(secondsOr(d.add.Timeout, defaultTimeout))
 	c.SetHeader("User-Agent", httpx.DefaultUserAgent)
+	// 普通客户端的 PUT 仅用于 COPY 回退，显式上传另用 uploadClient。
+	c.SetInterceptor(func(method string, req *http.Request) {
+		if method == http.MethodPut {
+			req.Header.Set("If-None-Match", "*")
+		}
+	})
 	if d.add.TLSSkip {
 		c.SetTransport(buildTransport(d.add))
 	}

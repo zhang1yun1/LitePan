@@ -310,9 +310,10 @@ func TestStrmRunAuditKeepsActualChangesAfterStop(t *testing.T) {
 	if removed != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("停止后的结果 = %d，%v", removed, err)
 	}
-	audit.finish(ScanResult{RemovedCount: removed, Failures: []ScanFailure{{
+	result := ScanResult{RemovedCount: removed, Failures: []ScanFailure{{
 		Kind: ScanFailureMetadata, Path: "测试.nfo", Reason: `下载 https://example.test/video?token=secret 失败`,
-	}}}, err)
+	}}}
+	audit.finish(scanPatchAfterRun(err, result), result.Failures)
 	runs, err := svc.ListRunHistory(t.Context(), task.ID)
 	if err != nil || len(runs) != 1 || runs[0].Status != "stopped" {
 		t.Fatalf("停止账单 = %+v，%v", runs, err)
@@ -337,7 +338,7 @@ func TestStrmRunRetentionPaginationAndRecovery(t *testing.T) {
 		if i == 0 {
 			oldest = audit.run.ID
 		}
-		audit.finish(ScanResult{Protected: true, ProtectReason: "上游清单不完整"}, nil)
+		audit.finish(scanPatchAfterRun(nil, ScanResult{Protected: true, ProtectReason: "上游清单不完整"}), nil)
 	}
 	runs, err := svc.ListRunHistory(ctx, task.ID)
 	if err != nil || len(runs) != 10 || runs[9].ID == oldest {

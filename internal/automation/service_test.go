@@ -49,12 +49,12 @@ func TestRefreshDirectoryClearsOnlyFollowingAccountDirectoryCaches(t *testing.T)
 		Strm:     strmSvc,
 	})
 
-	actions := prepareActions(decodeActions([]byte(`[
+	actions := decodeActions([]byte(`[
 		{"type":"cache_clear"},
 		{"type":"organize","params":{"task_id":" org-1 "}},
 		{"type":"strm","params":{"task_id":" 10 "}},
 		{"type":"organize","params":{"task_id":"legacy"}}
-	]`)))
+	]`))
 	result := service.executeAction(context.Background(), actions[0], actions[1:])
 	if result["success"] != true || result["message"] != "已刷新 2 个账号的目录缓存" {
 		t.Fatalf("刷新结果异常: %#v", result)
@@ -334,7 +334,7 @@ func TestValidateRuleAcceptsStrmScrapeAction(t *testing.T) {
 		Strm:  strmSvc,
 	})
 
-	result, err := service.ValidateRule(context.Background(), []RuleAction{
+	result, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "scrape-1", Type: domain.AutomationActionStrmScrape, Params: map[string]any{"task_id": 10, "write_mode": "missing_only", "failure_policy": "all_failed"}},
 	})
 	if err != nil {
@@ -344,7 +344,7 @@ func TestValidateRuleAcceptsStrmScrapeAction(t *testing.T) {
 		t.Fatalf("期望校验通过，实际 issues=%#v", result.Issues)
 	}
 
-	all, err := service.ValidateRule(context.Background(), []RuleAction{
+	all, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "scrape-all", Type: domain.AutomationActionStrmScrape, Params: map[string]any{}},
 	})
 	if err != nil {
@@ -354,7 +354,7 @@ func TestValidateRuleAcceptsStrmScrapeAction(t *testing.T) {
 		t.Fatalf("默认全部STRM任务应通过校验，实际 issues=%#v", all.Issues)
 	}
 
-	bad, err := service.ValidateRule(context.Background(), []RuleAction{
+	bad, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "scrape-2", Type: domain.AutomationActionStrmScrape, Params: map[string]any{"task_id": 10, "write_mode": "bad"}},
 	})
 	if err != nil {
@@ -364,7 +364,7 @@ func TestValidateRuleAcceptsStrmScrapeAction(t *testing.T) {
 		t.Fatalf("期望写入策略无效时校验失败")
 	}
 
-	badPolicy, err := service.ValidateRule(context.Background(), []RuleAction{
+	badPolicy, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "scrape-3", Type: domain.AutomationActionStrmScrape, Params: map[string]any{"task_id": 10, "failure_policy": "bad"}},
 	})
 	if err != nil {
@@ -379,7 +379,7 @@ func TestValidateRuleRequiresLibrarySelectionForEmbyLibraryMode(t *testing.T) {
 	t.Parallel()
 
 	service := New(Options{Rules: newAutomationRuleRepo(), Runs: &automationRunRepo{}})
-	result, err := service.ValidateRule(context.Background(), []RuleAction{
+	result, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "emby-1", Type: domain.AutomationActionEmbyRefresh, Params: map[string]any{"mode": "library"}},
 	})
 	if err != nil {
@@ -433,20 +433,20 @@ func TestParseLegacyActionParams(t *testing.T) {
 	}
 }
 
-func TestPrepareLegacyOrganizeParams(t *testing.T) {
-	actions := prepareActions(decodeActions([]byte(`[
+func TestParseLegacyOrganizeParams(t *testing.T) {
+	actions := decodeActions([]byte(`[
 		{"type":"organize","params":{"task_id":" org-01 "}},
 		{"type":"organize","params":{"task_id":12,"max_risk_percent":"0"}},
 		{"type":"organize","params":{"task_id":"old","max_risk_percent":null}},
 		{"type":"organize","params":{"task_id":"upper","max_risk_percent":120}},
 		{"type":"organize","params":{"task_id":"lower","max_risk_percent":-2}}
-	]`)))
+	]`))
 	for i, want := range []organizeActionParams{
 		{taskID: "org-01", maxRiskPercent: 30}, {taskID: "12", maxRiskPercent: 0},
 		{taskID: "old", maxRiskPercent: 30}, {taskID: "upper", maxRiskPercent: 100},
 		{taskID: "lower", maxRiskPercent: 0},
 	} {
-		if got := actions[i].organize; got != want {
+		if got := parseOrganizeActionParams(actions[i].Params); got != want {
 			t.Fatalf("旧版目录整理参数为 %+v，期望 %+v", got, want)
 		}
 	}
@@ -486,6 +486,7 @@ type fakeStrmScrapeRunner struct {
 	progresses map[int64]strmscrape.Progress
 	runErrors  map[int64]error
 	current    strmscrape.Progress
+	afterRun   func(strmscrape.RunRequest)
 }
 
 func (f *fakeStrmScrapeRunner) RunAsync(_ context.Context, req strmscrape.RunRequest) error {
@@ -499,6 +500,9 @@ func (f *fakeStrmScrapeRunner) RunAsync(_ context.Context, req strmscrape.RunReq
 	progress.TaskID = req.StrmTaskID
 	progress.Running = false
 	f.current = progress
+	if f.afterRun != nil {
+		f.afterRun(req)
+	}
 	return nil
 }
 
@@ -508,6 +512,8 @@ func (f *fakeStrmScrapeRunner) GetProgress() strmscrape.Progress {
 	return f.current
 }
 
+func (f *fakeStrmScrapeRunner) Stop() {}
+
 func (f *fakeStrmScrapeRunner) requestTaskIDs() []int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -516,6 +522,36 @@ func (f *fakeStrmScrapeRunner) requestTaskIDs() []int64 {
 		ids = append(ids, req.StrmTaskID)
 	}
 	return ids
+}
+
+func TestPartialRuleContinuesWithoutHidingFailure(t *testing.T) {
+	for _, tc := range []struct {
+		first, second   int64
+		condition, want string
+	}{
+		{1, 2, "prev_success", domain.AutomationRunPartial},
+		{3, 1, "always", domain.AutomationRunFailed},
+		{1, 3, "prev_success", domain.AutomationRunFailed},
+	} {
+		tasks := newStrmTaskRepo()
+		fake := &fakeStrmScrapeRunner{progresses: map[int64]strmscrape.Progress{
+			1: {Total: 3, Done: 3, Failed: 1}, 2: {Total: 1, Done: 1}, 3: {Total: 1, Done: 1, Failed: 1},
+		}}
+		for id := range fake.progresses {
+			tasks.tasks[id] = &domain.StrmTask{ID: id, Status: domain.StrmStatusActive}
+		}
+		rule := &domain.AutomationRule{ID: 1, Actions: mustJSON([]RuleAction{
+			{Type: domain.AutomationActionStrmScrape, Params: map[string]any{"task_id": tc.first}},
+			{Type: domain.AutomationActionStrmScrape, Condition: tc.condition, Params: map[string]any{"task_id": tc.second}},
+		})}
+		runs := &automationRunRepo{}
+		svc := New(Options{Rules: newAutomationRuleRepo(rule), Runs: runs, Strm: strm.NewService(strm.ServiceOptions{Repo: tasks})})
+		svc.strmScrape = fake
+		svc.runRule(queuedRun{ruleID: rule.ID, triggerSource: "manual"})
+		if len(fake.requestTaskIDs()) != 2 || rule.LastRunStatus != tc.want || runs.runs[1].Status != tc.want {
+			t.Fatalf("规则 %+v 执行了 %v，最近结果 %s，记录 %+v", tc, fake.requestTaskIDs(), rule.LastRunStatus, runs.runs[1])
+		}
+	}
 }
 
 func TestRunStrmScrapeAllEnabledTasks(t *testing.T) {
@@ -561,6 +597,56 @@ func TestRunStrmScrapeAllEnabledTasks(t *testing.T) {
 	if len(tasks) != 2 || tasks[0]["name"] != "已启用" || tasks[1]["name"] != "已启用二" ||
 		tasks[0]["status"] != "success" || tasks[1]["status"] != "partial" {
 		t.Fatalf("任务明细不正确: %#v", tasks)
+	}
+}
+
+func TestRunStrmScrapeStopsBatchWhenTaskWasStopped(t *testing.T) {
+	repo := newStrmTaskRepo(
+		&domain.StrmTask{ID: 1, Name: "一", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 2, Name: "二", Status: domain.StrmStatusActive},
+	)
+	strmSvc := strm.NewService(strm.ServiceOptions{Repo: repo})
+	fake := &fakeStrmScrapeRunner{progresses: map[int64]strmscrape.Progress{
+		1: {Canceled: true, Error: "context canceled"},
+		2: {Total: 1, Done: 1},
+	}}
+	svc := New(Options{Strm: strmSvc})
+	svc.strmScrape = fake
+
+	result := svc.runStrmScrape(t.Context(), parseStrmScrapeActionParams(nil))
+	if result["success"] != false || !strings.Contains(anyString(result["message"]), "已停止") {
+		t.Fatalf("停止后应中断整批刮削: %#v", result)
+	}
+	if got := fake.requestTaskIDs(); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("停止后不应继续请求后续任务: %v", got)
+	}
+}
+
+func TestRunStrmScrapeRechecksTaskStatusBeforeStarting(t *testing.T) {
+	repo := newStrmTaskRepo(
+		&domain.StrmTask{ID: 1, Name: "一", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 2, Name: "二", Status: domain.StrmStatusActive},
+	)
+	strmSvc := strm.NewService(strm.ServiceOptions{Repo: repo})
+	fake := &fakeStrmScrapeRunner{
+		progresses: map[int64]strmscrape.Progress{1: {Total: 1, Done: 1}, 2: {Total: 1, Done: 1}},
+		afterRun: func(req strmscrape.RunRequest) {
+			if req.StrmTaskID == 1 {
+				repo.mu.Lock()
+				repo.tasks[2].Status = domain.StrmStatusPaused
+				repo.mu.Unlock()
+			}
+		},
+	}
+	svc := New(Options{Strm: strmSvc})
+	svc.strmScrape = fake
+
+	result := svc.runStrmScrape(t.Context(), parseStrmScrapeActionParams(nil))
+	if result["success"] != true {
+		t.Fatalf("仅剩一任务成功: %#v", result)
+	}
+	if got := fake.requestTaskIDs(); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("快照后暂停的任务不应再启动: %v", got)
 	}
 }
 
@@ -625,6 +711,23 @@ func TestRunStrmScrapeAllTasksContinuesAfterTaskStartError(t *testing.T) {
 	}
 }
 
+func TestRunStrmScrapeReportsTaskLookupError(t *testing.T) {
+	repo := newStrmTaskRepo(
+		&domain.StrmTask{ID: 1, Name: "一", Status: domain.StrmStatusActive},
+		&domain.StrmTask{ID: 2, Name: "二", Status: domain.StrmStatusActive},
+	)
+	repo.getErrors = map[int64]error{2: errors.New("数据库暂时不可用")}
+	strmSvc := strm.NewService(strm.ServiceOptions{Repo: repo})
+	fake := &fakeStrmScrapeRunner{progresses: map[int64]strmscrape.Progress{1: {Total: 1, Done: 1}}}
+	svc := New(Options{Strm: strmSvc})
+	svc.strmScrape = fake
+
+	result := svc.runStrmScrape(t.Context(), parseStrmScrapeActionParams(nil))
+	if result["status"] != "failed" || result["success"] != false || !strings.Contains(anyString(result["message"]), "数据库暂时不可用") {
+		t.Fatalf("重查任务的仓储错误不应被吞: %#v", result)
+	}
+}
+
 func TestEvaluateOrganizeAction(t *testing.T) {
 	t.Parallel()
 
@@ -638,6 +741,13 @@ func TestEvaluateOrganizeAction(t *testing.T) {
 		riskTotal   int
 		messagePart string
 	}{
+		{
+			name:      "子目录扫描失败不能当作目录为空",
+			summary:   map[string]any{"total": 0, "scan_failed_dirs": 1},
+			maxRisk:   100,
+			completed: true, success: false, risk: 0, riskTotal: 0,
+			messagePart: "1 个目录读取失败",
+		},
 		{
 			name:      "全部正常跳过不阻断",
 			summary:   map[string]any{"total": 67, "skipped": 67, "normal_skipped": 67},
@@ -741,7 +851,7 @@ func TestValidateRuleChecksEveryOrganizeStrmCombination(t *testing.T) {
 		Strm:     strmSvc,
 	})
 
-	result, err := service.ValidateRule(context.Background(), []RuleAction{
+	result, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "org-1", Type: domain.AutomationActionOrganize, Params: map[string]any{"task_id": "org-1"}},
 		{ID: "org-2", Type: domain.AutomationActionOrganize, Params: map[string]any{"task_id": "org-2"}},
 		{ID: "strm-1", Type: domain.AutomationActionStrm, Params: map[string]any{"task_id": 10}},
@@ -953,7 +1063,7 @@ func TestValidateRuleAcceptsClassifiedOrganizeTarget(t *testing.T) {
 		Strm:     strmSvc,
 	})
 
-	result, err := service.ValidateRule(context.Background(), []RuleAction{
+	result, err := service.ValidateRuleForTrigger(context.Background(), "", nil, []RuleAction{
 		{ID: "organize", Type: domain.AutomationActionOrganize, Params: map[string]any{"task_id": "org-tv"}},
 		{ID: "strm", Type: domain.AutomationActionStrm, Params: map[string]any{"task_id": 10}},
 	})
@@ -962,6 +1072,28 @@ func TestValidateRuleAcceptsClassifiedOrganizeTarget(t *testing.T) {
 	}
 	if !result.OK || len(result.Issues) != 0 {
 		t.Fatalf("分类实际落点已在 STRM 目录内，不应拦截: %#v", result)
+	}
+}
+
+func TestValidateRuleRequiresSavedOrganizeTasks(t *testing.T) {
+	organize := mediaorganize.NewService(mediaorganize.ServiceOptions{Repo: newMediaOrganizeTaskRepo()})
+	svc := New(Options{Organize: organize})
+	const trigger = domain.AutomationTriggerOrganizeCompleted
+	if _, err := svc.ValidateRuleForTrigger(t.Context(), trigger, map[string]any{"task_id": "missing"}, nil); err == nil {
+		t.Fatal("触发任务查询失败不应通过预检")
+	}
+	if result, err := svc.ValidateRuleForTrigger(t.Context(), trigger, nil, nil); err != nil || !result.OK {
+		t.Fatalf("未选择触发任务的草稿应允许预检: %+v, %v", result, err)
+	}
+	quick, err := organize.CreateQuickTask(&domain.MediaOrganizeTask{TaskName: "快捷整理", AccountID: 1, Config: mustJSON(map[string]any{
+		"action_type": "rename", "rename_marker": "off", "target_directory": "/影视", "target_directory_id": "movie",
+	})}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.ValidateRuleForTrigger(t.Context(), "", nil, []RuleAction{{Type: domain.AutomationActionOrganize, Params: map[string]any{"task_id": quick.ID}}})
+	if err != nil || result.OK || len(result.Issues) != 1 || result.Issues[0].ActionIndex != 0 {
+		t.Fatalf("一次性整理不能作为联动动作: %+v, %v", result, err)
 	}
 }
 
@@ -985,7 +1117,7 @@ func TestValidateRuleReusesTasksAndKeepsIssueOrder(t *testing.T) {
 		}),
 		Strm: strm.NewService(strm.ServiceOptions{Repo: strmRepo}),
 	})
-	result, err := service.ValidateRule(t.Context(), []RuleAction{
+	result, err := service.ValidateRuleForTrigger(t.Context(), "", nil, []RuleAction{
 		{Type: domain.AutomationActionCacheClear},
 		{Type: domain.AutomationActionOrganize, Params: map[string]any{"task_id": "org-tv"}},
 		{Type: domain.AutomationActionStrm, Params: map[string]any{"task_id": "10"}},
@@ -1355,6 +1487,7 @@ type strmTaskRepo struct {
 	tasks               map[int64]*domain.StrmTask
 	failManualUpdateFor map[int64]error
 	getCalls            map[int64]int
+	getErrors           map[int64]error
 }
 
 func newStrmTaskRepo(tasks ...*domain.StrmTask) *strmTaskRepo {
@@ -1398,13 +1531,17 @@ func (r *strmTaskRepo) Get(_ context.Context, id int64) (*domain.StrmTask, error
 	if r.getCalls != nil {
 		r.getCalls[id]++
 	}
+	if err := r.getErrors[id]; err != nil {
+		return nil, err
+	}
 	task, ok := r.tasks[id]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, domain.Errorf(domain.CodeNotFound, "STRM 任务不存在")
 	}
 	copy := *task
 	return &copy, nil
 }
+
 func (r *strmTaskRepo) Update(_ context.Context, task *domain.StrmTask) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1425,3 +1562,70 @@ func (configRepoStub) Get(context.Context, string) (string, bool, error) {
 	return "", false, nil
 }
 func (configRepoStub) Set(context.Context, string, string) error { return nil }
+
+func TestInvalidStrmTaskIDDoesNotExpandScope(t *testing.T) {
+	s := New(Options{Strm: strm.NewService(strm.ServiceOptions{Repo: newStrmTaskRepo(&domain.StrmTask{ID: 12, Status: domain.StrmStatusActive})})})
+	fake := &fakeStrmScrapeRunner{}
+	s.strmScrape = fake
+	for _, id := range []any{-1, 0.5, 12.5, "abc", "12abc", "0.0", true, "9223372036854775808"} {
+		p := map[string]any{"task_id": id, "write_mode": "overwrite"}
+		for _, kind := range []string{domain.AutomationActionStrm, domain.AutomationActionStrmScrape} {
+			check, err := s.ValidateRuleForTrigger(t.Context(), "", nil, []RuleAction{{Type: kind, Params: p}})
+			if err != nil || check.OK {
+				t.Fatalf("%s 未拒绝 %v：%v", kind, id, err)
+			}
+		}
+		if got := s.runStrmScrape(t.Context(), parseStrmScrapeActionParams(p)); got["success"] != false || len(fake.requests) != 0 {
+			t.Fatalf("%v 不应启动任务：%v", id, got)
+		}
+	}
+	for _, id := range []any{nil, 0, " 0 ", ""} {
+		if parseStrmTaskID(id) != 0 {
+			t.Fatalf("旧规则全部任务值 %v 无效", id)
+		}
+	}
+	if parseStrmTaskID(" 12 ") != 12 || parseStrmTaskID(1000000.0) != 1000000 {
+		t.Fatal("合法任务 ID 解析失败")
+	}
+}
+
+func TestNormalizeScheduleClock(t *testing.T) {
+	s := New(Options{})
+	for _, kind := range []string{domain.AutomationTriggerDaily, domain.AutomationTriggerInterval, domain.AutomationTriggerAdvanced} {
+		for _, value := range []string{"00:00", " 9:05 ", "2:3", "23:59", "", "25:70", "12:60", "abc", "9:00x", "1:2:3", "-1:10"} {
+			cfg := map[string]any{"time": value, "start_time": value, "interval_hours": 1, "schedule_mode": "weekly", "weekdays": []any{1}}
+			_, err := s.normalizeInput(t.Context(), RuleInput{Name: "时间校验", TriggerType: kind, TriggerConfig: cfg, Actions: []RuleAction{{Type: domain.AutomationActionDelay}}})
+			want := value == "00:00" || value == " 9:05 " || value == "2:3" || value == "23:59"
+			if (err == nil) != want {
+				t.Fatalf("%s 时间 %q 校验异常：%v", kind, value, err)
+			}
+		}
+	}
+}
+
+func TestNormalizeRuleAllowsUpTo16Actions(t *testing.T) {
+	s := New(Options{})
+	actions := make([]RuleAction, 0, 17)
+	for range 16 {
+		actions = append(actions, RuleAction{
+			Type:   domain.AutomationActionDelay,
+			Params: map[string]any{"seconds": 1},
+		})
+	}
+	input := RuleInput{
+		Name:          "动作上限",
+		TriggerType:   domain.AutomationTriggerDaily,
+		TriggerConfig: map[string]any{"time": "07:00"},
+		Actions:       actions,
+	}
+	if _, err := s.normalizeInput(t.Context(), input); err != nil {
+		t.Fatalf("16 个动作应允许保存：%v", err)
+	}
+	input.Actions = append(input.Actions, RuleAction{
+		Type:   domain.AutomationActionDelay,
+		Params: map[string]any{"seconds": 1},
+	})
+	if _, err := s.normalizeInput(t.Context(), input); err == nil || !strings.Contains(err.Error(), "当前最多支持 16 个动作") {
+		t.Fatalf("第 17 个动作应被拒绝，实际错误：%v", err)
+	}
+}

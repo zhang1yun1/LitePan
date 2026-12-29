@@ -14,6 +14,7 @@ import (
 	"litepan/internal/domain"
 	"litepan/internal/eventbus"
 	"litepan/internal/settings"
+	"litepan/internal/startupwait"
 	"litepan/internal/strm"
 )
 
@@ -169,12 +170,6 @@ func (s *Service) startAsyncOperation(taskID int64, total int, message, doneMess
 		}
 	}
 	s.mu.Lock()
-	if s.progress.Running {
-		s.mu.Unlock()
-		releaseFiles()
-		s.operationMu.Unlock()
-		return domain.Errorf(domain.CodeValidation, "刮削任务进行中")
-	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	s.progress = Progress{
@@ -187,13 +182,13 @@ func (s *Service) startAsyncOperation(taskID int64, total int, message, doneMess
 	s.mu.Unlock()
 
 	go func() {
-		defer releaseFiles()
-		defer s.operationMu.Unlock()
 		defer cancel()
 		err := run(runCtx)
+		releaseFiles()
 		s.mu.Lock()
 		s.progress.Running = false
 		s.progress.CurrentItemID = ""
+		s.progress.Canceled = runCtx.Err() == context.Canceled
 		s.cancel = nil
 		if err != nil {
 			s.progress.Error = err.Error()
@@ -204,6 +199,8 @@ func (s *Service) startAsyncOperation(taskID int64, total int, message, doneMess
 		} else if s.progress.Message == "" {
 			s.progress.Message = doneMessage
 		}
+		// 联动读取到完成进度后，可以立即启动下一项。
+		s.operationMu.Unlock()
 		s.mu.Unlock()
 	}()
 	return nil
@@ -329,7 +326,7 @@ func (s *Service) MarkNormal(ctx context.Context, req MarkNormalRequest) (*Item,
 		mediaType = requested
 	}
 	if req.ClearMatch {
-		if err := clearScrapedMetadata(g); err != nil {
+		if err := s.clearScrapedMetadata(ctx, g); err != nil {
 			return nil, domain.Errorf(domain.CodeDriverError, "清理错误匹配元数据：%v", err)
 		}
 		if err := writeManualComplete(g, mediaType); err != nil {
@@ -443,7 +440,7 @@ func (s *Service) OpenArtwork(ctx context.Context, strmTaskID int64, rel string)
 	if err != nil {
 		return nil, err
 	}
-	rel = filepath.FromSlash(strings.TrimSpace(rel))
+	rel = filepath.FromSlash(rel)
 	if !filepath.IsLocal(rel) || !supportedArtwork(rel) {
 		return nil, domain.Errorf(domain.CodeValidation, "图片路径无效")
 	}
@@ -566,7 +563,9 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 				p.CurrentItemID = ""
 				p.Message = "匹配失败：" + displayName
 			})
-			time.Sleep(interval)
+			if !startupwait.Delay(ctx, interval) {
+				return ctx.Err()
+			}
 			continue
 		}
 		title := strings.TrimSpace(info.Title)
@@ -587,7 +586,9 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 				p.CurrentItemID = ""
 				p.Message = "写入失败：" + title
 			})
-			time.Sleep(interval)
+			if !startupwait.Delay(ctx, interval) {
+				return ctx.Err()
+			}
 			continue
 		}
 		s.upsertIndexItem(ctx, req.StrmTaskID, root, g)
@@ -599,7 +600,9 @@ func (s *Service) run(ctx context.Context, req RunRequest) error {
 			p.UpdatedItem = &updated
 			p.Message = "已刮削：" + title
 		})
-		time.Sleep(interval)
+		if !startupwait.Delay(ctx, interval) {
+			return ctx.Err()
+		}
 	}
 	// 全量对账一次，去掉已删除作品
 	_ = s.RebuildIndex(ctx, req.StrmTaskID)

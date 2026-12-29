@@ -137,7 +137,7 @@ func (s *Service) CreateTask(ctx context.Context, task *domain.MediaOrganizeTask
 	if s.repo == nil {
 		return nil, domain.Errorf(domain.CodeInternal, "媒体整理仓储未就绪")
 	}
-	if err := s.validateTaskForSave(task); err != nil {
+	if _, err := s.validateTaskForSave(task); err != nil {
 		return nil, err
 	}
 	if task.Status == "" {
@@ -156,7 +156,7 @@ func (s *Service) UpdateTask(ctx context.Context, task *domain.MediaOrganizeTask
 	if s.repo == nil {
 		return domain.Errorf(domain.CodeInternal, "媒体整理仓储未就绪")
 	}
-	if err := s.validateTaskForSave(task); err != nil {
+	if _, err := s.validateTaskForSave(task); err != nil {
 		return err
 	}
 	if err := s.repo.Update(ctx, task); err != nil {
@@ -165,22 +165,22 @@ func (s *Service) UpdateTask(ctx context.Context, task *domain.MediaOrganizeTask
 	return s.deletePlanFile(task.ID)
 }
 
-func (s *Service) validateTaskForSave(task *domain.MediaOrganizeTask) error {
+func (s *Service) validateTaskForSave(task *domain.MediaOrganizeTask) (map[string]any, error) {
 	if task == nil {
-		return domain.Errorf(domain.CodeValidation, "无效媒体整理任务")
+		return nil, domain.Errorf(domain.CodeValidation, "无效媒体整理任务")
 	}
 	if strings.TrimSpace(task.TaskName) == "" {
-		return domain.Errorf(domain.CodeValidation, "任务名称不能为空")
+		return nil, domain.Errorf(domain.CodeValidation, "任务名称不能为空")
 	}
 	cfg, err := s.loadTaskConfig(task)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	accountID, err := s.resolveAccountID(task, cfg)
 	if err != nil || accountID <= 0 {
-		return domain.Errorf(domain.CodeValidation, "请选择网盘账号")
+		return nil, domain.Errorf(domain.CodeValidation, "请选择网盘账号")
 	}
-	return validateTaskActionConfig(cfg)
+	return cfg, validateTaskActionConfig(cfg)
 }
 
 func validateTaskActionConfig(cfg map[string]any) error {
@@ -669,9 +669,23 @@ func (s *Service) GetRunningAccountIDs() []int64 {
 	return out
 }
 
+// ParseName 是单个文件名/目录名的统一解析入口：Open API 与目录整理内部共用。
+func ParseName(name, kind string) (map[string]any, error) {
+	var parsed rules.ParsedMedia
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "file":
+		parsed = rules.ParseFilenameStrict(name)
+	case "dir", "directory":
+		parsed = rules.ParseDirName(name)
+	default:
+		return nil, domain.Errorf(domain.CodeValidation, "kind 只能是 file 或 dir")
+	}
+	return rules.NormalizeParsedMedia(parsed).ToMap(), nil
+}
+
 func (s *Service) GuessFilename(name string) map[string]any {
-	parsed := rules.NormalizeParsedMedia(rules.ParseFilenameStrict(name))
-	return parsed.ToMap()
+	parsed, _ := ParseName(name, "file")
+	return parsed
 }
 
 func (s *Service) ValidateTMDB(ctx context.Context, overrides map[string]any) (map[string]any, error) {
@@ -793,7 +807,7 @@ func (s *Service) applyPlanRunner(ctx context.Context, taskID string, plan *Plan
 		"account_id", accountID,
 		"result", formatSummaryZh(summary),
 	)
-	if err == nil && saveErr == nil && hasCompletedOrganizeChanges(plan) {
+	if err == nil && saveErr == nil && summary["scan_failed_dirs"] == 0 && hasCompletedOrganizeChanges(plan) {
 		return summary
 	}
 	return nil
@@ -1071,6 +1085,7 @@ func summarizePlan(plan *Plan, aborted bool) map[string]any {
 		"skipped":          skipped,
 		"normal_skipped":   normalSkipped,
 		"abnormal_skipped": skipped - normalSkipped,
+		"scan_failed_dirs": len(bindingMapSlice(plan.Diagnostics["scan_failed"])),
 		"failed":           failed,
 		"pending":          pending,
 		"stopped":          aborted,
@@ -1090,6 +1105,9 @@ func formatSummaryZh(summary map[string]any) string {
 		n("total"), n("renamed")+n("moved"), n("renamed"), n("moved"),
 		n("skipped"), n("normal_skipped"), n("abnormal_skipped"), n("failed"), n("pending"),
 	)
+	if dirs := n("scan_failed_dirs"); dirs > 0 {
+		line += fmt.Sprintf("，%d 个目录扫描失败", dirs)
+	}
 	if stopped, _ := summary["stopped"].(bool); stopped {
 		line += "（已中止）"
 	}

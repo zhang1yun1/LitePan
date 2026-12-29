@@ -84,7 +84,7 @@ func TestPruneDirCache(t *testing.T) {
 				t.Fatal(err)
 			}
 			task := &domain.StrmTask{AccountID: 1, Path: "/root"}
-			if err := pruneDirCache(ctx, ScanDeps{DirCache: cache}, task, entries); err != nil {
+			if err := pruneDirCache(ctx, ScanDeps{DirCache: cache}, task, describeEnhancedDirs(entries)); err != nil {
 				t.Fatal(err)
 			}
 			for i, dir := range dirs {

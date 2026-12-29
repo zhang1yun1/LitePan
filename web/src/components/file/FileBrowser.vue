@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch, watchEffect } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { storeToRefs } from "pinia";
 import { useBrowserStore, type Crumb } from "@/stores/browser";
@@ -116,6 +116,10 @@ const backFabStyle = computed(() => ({
 const mobileFavoritesOpen = ref(false);
 const mobileAccountSheetOpen = ref(false);
 
+function syncCompactHome(event: StorageEvent) {
+  if (event.key === COMPACT_HOME_STORAGE_KEY) compactHomeEnabled.value = event.newValue === "1";
+}
+
 function updateMobileLayout(event: MediaQueryListEvent) {
   isMobile.value = event.matches;
   mobileFavoritesOpen.value = false;
@@ -123,22 +127,11 @@ function updateMobileLayout(event: MediaQueryListEvent) {
   backFabSidePickerOpen.value = false;
 }
 
-function openMobileAccountSheet() {
-  if (!floatingAccountSwitchEnabled.value) return;
-  mobileAccountSheetOpen.value = true;
-}
-
-function selectMobileAccount(id: number) {
-  mobileAccountSheetOpen.value = false;
-  void store.selectAccount(id);
-}
-
 let backFabPressTimer: number | null = null;
 let backFabSuppressTimer: number | null = null;
 let backFabPointerId: number | null = null;
 let backFabStartX = 0;
 let backFabStartY = 0;
-let suppressBackFabClick = false;
 let backFabPressActive = false;
 
 function clearBackFabSelection() {
@@ -183,7 +176,6 @@ function clearBackFabPressTimer() {
 }
 
 function clearBackFabClickSuppression() {
-  suppressBackFabClick = false;
   if (backFabSuppressTimer !== null) {
     window.clearTimeout(backFabSuppressTimer);
     backFabSuppressTimer = null;
@@ -191,12 +183,8 @@ function clearBackFabClickSuppression() {
 }
 
 function armBackFabClickSuppression() {
-  suppressBackFabClick = true;
-  if (backFabSuppressTimer !== null) window.clearTimeout(backFabSuppressTimer);
-  backFabSuppressTimer = window.setTimeout(() => {
-    suppressBackFabClick = false;
-    backFabSuppressTimer = null;
-  }, 800);
+  clearBackFabClickSuppression();
+  backFabSuppressTimer = window.setTimeout(clearBackFabClickSuppression, 800);
 }
 
 function startBackFabPress(event: PointerEvent) {
@@ -228,14 +216,10 @@ function finishBackFabPress(event: PointerEvent) {
 }
 
 function handleBackFabClick(event: MouseEvent) {
-  if (suppressBackFabClick) {
+  if (backFabSuppressTimer !== null) {
     event.preventDefault();
     event.stopPropagation();
-    suppressBackFabClick = false;
-    if (backFabSuppressTimer !== null) {
-      window.clearTimeout(backFabSuppressTimer);
-      backFabSuppressTimer = null;
-    }
+    clearBackFabClickSuppression();
     return;
   }
   if (loading.value) return;
@@ -326,13 +310,12 @@ const { sortKey, sortOrder, sortBy, sortClass } = useFileSort(files, sortAccount
 const { selectedFiles } = useFileSelection(files, selectedIds);
 
 function getDeleteMode(): DeleteMode {
-  const account = accounts.value.find((a) => a.id === currentAccountId.value);
-  if (!account?.config) return "recycle";
   try {
-    const cfg = JSON.parse(account.config) as { delete_mode?: string };
-    return cfg.delete_mode === "delete" || cfg.delete_mode === "permanent" ? "permanent" : "recycle";
+    const mode = JSON.parse(selectedAccount.value?.config || "{}").delete_mode;
+    if (mode === "delete" || mode === "permanent") return "permanent";
+    return mode === "trash" ? "recycle" : "unknown";
   } catch {
-    return "recycle";
+    return "unknown";
   }
 }
 
@@ -673,30 +656,21 @@ async function handleGenerateCurrentDirectoryStrm() {
         is_dir: file.is_dir,
       })),
     });
-    if (
-      (result.media_count || 0) <= 0 &&
-      (result.deleted || 0) <= 0 &&
-      (result.metadata_created || 0) <= 0 &&
-      (result.metadata_uploaded || 0) <= 0 &&
-      (result.metadata_deleted || 0) <= 0
-    ) {
-      toast.info("当前目录没有需要同步的 STRM");
-      return;
-    }
     const parts: string[] = [];
-    if ((result.created || 0) > 0) parts.push(`新增 ${result.created}`);
-    if ((result.updated || 0) > 0) parts.push(`更新 ${result.updated}`);
-    if ((result.deleted || 0) > 0) parts.push(`删除 ${result.deleted}`);
-    if (parts.length > 0) {
+    if (result.created > 0) parts.push(`新增 ${result.created}`);
+    if (result.updated > 0) parts.push(`更新 ${result.updated}`);
+    if (result.skipped_conflict > 0) parts.push(`冲突跳过 ${result.skipped_conflict}`);
+    if (result.skipped_path_too_long > 0) parts.push(`路径过长跳过 ${result.skipped_path_too_long}`);
+    if (result.skipped_conflict > 0 || result.skipped_path_too_long > 0) {
+      toast.warning(`STRM 同步：${parts.join(" · ")}`);
+    } else if (parts.length) {
       toast.success(`STRM 同步完成：${parts.join(" · ")}`);
-    } else if (
-      (result.metadata_created || 0) > 0 ||
-      (result.metadata_uploaded || 0) > 0 ||
-      (result.metadata_deleted || 0) > 0
-    ) {
-      toast.success("STRM 元数据同步完成");
-    } else {
+    } else if (result.metadata_created > 0) {
+      toast.success("已补齐本地 STRM 元数据");
+    } else if (result.media_count > 0) {
       toast.success("STRM 已是最新");
+    } else {
+      toast.info("当前目录没有需要同步的 STRM");
     }
   } catch (error) {
     toast.error(getApiErrorMessage(error, "当前目录 STRM 生成失败"));
@@ -1139,6 +1113,7 @@ watch(browseAccessMode, async (mode, prevMode) => {
 
 onMounted(async () => {
   mobileQuery.addEventListener("change", updateMobileLayout);
+  window.addEventListener("storage", syncCompactHome);
   // 守卫进入首页时已拉取过认证状态，有缓存则跳过，避免重复的 /auth/status 往返。
   if (!auth.loaded) await auth.load();
   // 公共系统配置只影响账号切换 UI 与 STRM 提示，不在文件首屏关键路径上，后台并行拉取。
@@ -1172,40 +1147,29 @@ onMounted(async () => {
 
 onUnmounted(() => {
   mobileQuery.removeEventListener("change", updateMobileLayout);
+  window.removeEventListener("storage", syncCompactHome);
   clearBackFabPressTimer();
   stopBackFabSelectionGuard();
-  if (backFabSuppressTimer !== null) window.clearTimeout(backFabSuppressTimer);
+  clearBackFabClickSuppression();
   stopDragUnlock();
   clearNameAlignApplyProgress();
   uploadApi.cleanupUploadTasks();
   homeFooterStatus.onOpenTaskPanel(null);
 });
 
-// 简约首页：性能与传输任务状态推送到 footer 单例，由全局 AppFooter 展示。
 const homeFooterStatus = useHomeFooterStatus();
-watch(
-  [
-    () => responseTime.value,
-    () => cacheRate.value,
-    uploadTaskActive,
-    uploadTaskFailed,
-    uploadTaskSuccess,
-    transferTaskCount,
-    transferTaskText,
-  ],
-  () => {
-    homeFooterStatus.update({
-      responseTime: responseTime.value,
-      cacheRate: cacheRate.value,
-      uploadTaskActive: uploadTaskActive.value,
-      uploadTaskFailed: uploadTaskFailed.value,
-      uploadTaskSuccess: uploadTaskSuccess.value,
-      uploadTaskCount: transferTaskCount.value,
-      uploadTaskLabel: transferTaskText.value,
-    });
-  },
-  { immediate: true },
-);
+watchEffect(() => {
+  homeFooterStatus.update({
+    compactHome: effectiveCompactHome.value,
+    responseTime: responseTime.value,
+    cacheRate: cacheRate.value,
+    uploadTaskActive: uploadTaskActive.value,
+    uploadTaskFailed: uploadTaskFailed.value,
+    uploadTaskSuccess: uploadTaskSuccess.value,
+    uploadTaskCount: transferTaskCount.value,
+    uploadTaskLabel: transferTaskText.value,
+  });
+});
 homeFooterStatus.onOpenTaskPanel(openTaskPanel);
 </script>
 
@@ -1245,7 +1209,7 @@ homeFooterStatus.onOpenTaskPanel(openTaskPanel);
         class="browser__account-entry"
         :aria-label="`切换账号，当前 ${selectedAccountName || '未选择'}`"
         aria-haspopup="dialog"
-        @click="openMobileAccountSheet"
+        @click="mobileAccountSheetOpen = true"
       >
         <span
           class="browser__account-entry-logo"
@@ -1268,14 +1232,13 @@ homeFooterStatus.onOpenTaskPanel(openTaskPanel);
       :accounts="accounts"
       :model-value="currentAccountId"
       @close="mobileAccountSheetOpen = false"
-      @update:model-value="selectMobileAccount"
+      @update:model-value="store.selectAccount"
     />
 
     <button
       v-if="isMobile && showBrowserFrame && breadcrumb.length > 1"
       type="button"
       class="browser__mobile-back-fab"
-      :class="{ 'is-left': backFabSide === 'left' }"
       :style="backFabStyle"
       aria-label="返回上一级；长按可切换按钮位置"
       title="返回上一级（长按切换位置）"
@@ -1354,7 +1317,6 @@ homeFooterStatus.onOpenTaskPanel(openTaskPanel);
         :upload-task-failed="uploadTaskFailed"
         :upload-task-success="uploadTaskSuccess"
         :upload-task-label="transferTaskText"
-        :upload-task-count="transferTaskCount"
         :favorites-open="isMobile ? mobileFavoritesOpen : favoritesOpen"
         :offline-download-supported="offline.capability.value?.supported"
         :compact-home="effectiveCompactHome"

@@ -134,6 +134,9 @@ func (s *Service) Resolve(ctx context.Context, accountID int64, fileID, ua strin
 		if err != nil {
 			return Resolved{}, err
 		}
+		if fresh.Link.NoCache {
+			return fresh, nil
+		}
 		ttl := fresh.Link.Expiration
 		if ttl <= 0 {
 			ttl = defaultLinkTTL
